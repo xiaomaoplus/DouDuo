@@ -94,8 +94,13 @@ final class DYMessageCache: ObservableObject {
         save()
     }
 
-    /// 本机已读标记：进过的会话在同一条最新消息下不再显示未读，不等服务端回写、也不被在途的旧同步覆盖
+    /// 本机已读标记：进过的会话或本地消红点后的会话，在同一条最新消息下不再显示未读，按账号落盘持久化
     private var readMarks = DYConversationReadMarks()
+    /// 通知分组本地消红点基线：group → 消红点时服务端返回的计数。未超过基线显示 0，有新通知显示增量。
+    private var noticeBaseline: [Int: Int] = [:]
+    /// 最近一次从服务端拿到的原始通知计数（未扣基线），用于「全部已读（纯消红点）」记录基线。
+    private var lastServerNoticeCounts: [Int: Int] = [:]
+
     func isReadLocally(_ rowID: String, lastMessageID: String?) -> Bool {
         readMarks.covers(rowID, lastMessageID: lastMessageID)
     }
@@ -103,14 +108,41 @@ final class DYMessageCache: ObservableObject {
     @discardableResult
     func markConversationReadLocally(_ rowID: String, lastMessageID: String?) -> [DYConversationRow] {
         readMarks.mark(rowID, lastMessageID: lastMessageID)
-        var changed = false
+        snapshot.localReadMarks = readMarks.storage
         for i in snapshot.conversations.indices where snapshot.conversations[i].id == rowID && !snapshot.conversations[i].badge.isEmpty {
             snapshot.conversations[i].badge = ""
-            changed = true
         }
-        if changed { save() }
+        save()
         // 陌生人列表（含「我没关注」的单聊）也清掉这一行，陌生人总未读跟着重算
         clearStrangerBadge(rowID)
+        return snapshot.conversations
+    }
+
+    /// 纯本地消红点（不向抖音服务器发送已读请求，不动服务器消息状态），按账号落盘持久化。
+    @discardableResult
+    func muteBadgesLocally(rows: [DYConversationRow], groups: [Int]) -> [DYConversationRow] {
+        for row in rows {
+            readMarks.mark(row.id, lastMessageID: row.readMarkToken)
+            for i in snapshot.conversations.indices where snapshot.conversations[i].id == row.id && !snapshot.conversations[i].badge.isEmpty {
+                snapshot.conversations[i].badge = ""
+            }
+            clearStrangerBadge(row.id)
+        }
+        let now = Date()
+        for g in groups {
+            let currentShown = snapshot.counts[g] ?? 0
+            let raw = max(lastServerNoticeCounts[g] ?? 0, (noticeBaseline[g] ?? 0) + currentShown)
+            if raw > 0 { noticeBaseline[g] = max(noticeBaseline[g] ?? 0, raw) }
+            justRead[g] = now
+            snapshot.counts[g] = 0
+        }
+        snapshot.localReadMarks = readMarks.storage
+        snapshot.noticeReadBaseline = noticeBaseline
+        if !groups.isEmpty {
+            let remainingNotices = [DYNoticeGroup.comment, .digg, .fans, .system].reduce(0) { $0 + (snapshot.counts[$1.rawValue] ?? 0) }
+            lastNoticeBadge = remainingNotices
+        }
+        save()
         return snapshot.conversations
     }
 
@@ -125,10 +157,10 @@ final class DYMessageCache: ObservableObject {
         }
     }
 
-    /// 服务端未读可能还没回写（或这次退回了网页列表）：本机看过、且没有更新消息的行不再显示未读
+    /// 服务端未读可能还没回写（或本机已静默消红点）：没有更新消息的行不再显示未读
     func applyReadMarks(_ rows: [DYConversationRow]) -> [DYConversationRow] {
         rows.map { r in
-            guard !r.badge.isEmpty, readMarks.covers(r.id, lastMessageID: r.lastMessageID) else { return r }
+            guard !r.badge.isEmpty, readMarks.covers(r.id, lastMessageID: r.readMarkToken) else { return r }
             var r = r; r.badge = ""; return r
         }
     }
@@ -203,6 +235,8 @@ final class DYMessageCache: ObservableObject {
         var friendHasMore: Bool?
         var hiddenConversations: [String: DYConversationRow]?
         var deletedConversations: [String: Double]?
+        var localReadMarks: [String: String]?
+        var noticeReadBaseline: [Int: Int]?
     }
     var snapshot = { var s = Snapshot(); s.v = Snapshot.currentV; return s }()
     let chatModel = DouyinWebModel()
@@ -268,6 +302,8 @@ final class DYMessageCache: ObservableObject {
                 selectedChat = nil; strangerRows = []; strangerUnread = nil; unfollowedRows = []
                 follow = [:]; follower = [:]; followChecked = []; hiddenConversations = [:]
                 deletedConversations = [:]
+                readMarks = DYConversationReadMarks()
+                noticeBaseline = [:]; lastServerNoticeCounts = [:]
             }
             return
         }
@@ -324,7 +360,10 @@ final class DYMessageCache: ObservableObject {
         follow = snapshot.follow ?? [:]; follower = snapshot.follower ?? [:]; followChecked = []
         hiddenConversations = snapshot.hiddenConversations ?? [:]
         deletedConversations = snapshot.deletedConversations ?? [:]
-        readMarks = DYConversationReadMarks()
+        readMarks = DYConversationReadMarks(marks: snapshot.localReadMarks ?? [:])
+        noticeBaseline = snapshot.noticeReadBaseline ?? [:]
+        lastServerNoticeCounts = [:]
+        snapshot.conversations = applyReadMarks(snapshot.conversations)
         DYPeopleCache.shared.activate(scope: scope)
         if !DYPeopleCache.shared.hasFriendsSnapshot && !snapshot.friends.isEmpty {
             DYPeopleCache.shared.mergeFriends(snapshot.friends, scope: scope)
@@ -411,12 +450,39 @@ final class DYMessageCache: ObservableObject {
     /// 刚标已读的分组 → 时间。抖音标已读后未读数接口要过一会才归零，期间以本地 0 为准，
     /// 否则返回后角标还在，要再点进别的分类（再触发一次刷新）才清掉。
     private var justRead: [Int: Date] = [:]
-    /// 服务端未读数 → 显示用：刚读过的分组在 30 秒内按 0 显示
+    /// 服务端未读数 → 显示用：刚读过的分组在 30 秒内按 0 显示；本地消红点基线以下按 0 显示，有新通知显示增量
     func applyReadMask(_ server: [Int: Int]) -> [Int: Int] {
         let now = Date()
         justRead = justRead.filter { now.timeIntervalSince($0.value) < 30 }
+        for (g, c) in server { lastServerNoticeCounts[g] = c }
         var out = server
+        var baselineChanged = false
+        for (g, count) in server {
+            if justRead[g] != nil {
+                out[g] = 0
+                if let base = noticeBaseline[g], count < base {
+                    noticeBaseline[g] = count
+                    baselineChanged = true
+                }
+                continue
+            }
+            if let base = noticeBaseline[g], base > 0 {
+                if count <= base {
+                    out[g] = 0
+                    if count < base {
+                        noticeBaseline[g] = count
+                        baselineChanged = true
+                    }
+                } else {
+                    out[g] = count - base
+                }
+            }
+        }
         for g in justRead.keys { out[g] = 0 }
+        if baselineChanged {
+            snapshot.noticeReadBaseline = noticeBaseline
+            save()
+        }
         return out
     }
     /// 上一次成功拉到的通知未读数（入口红点用；接口失败时沿用）
@@ -435,7 +501,9 @@ final class DYMessageCache: ObservableObject {
         let masked = applyReadMask(raw)
         let parts = [DYNoticeGroup.comment, .digg, .fans, .system].map(\.rawValue)
         let cleared = parts.reduce(0) { $0 + ((raw[$1] ?? 0) - (masked[$1] ?? 0)) }
-        if let all = raw[DYNoticeGroup.all.rawValue] { return max(0, all - cleared) }
+        if let allRaw = raw[DYNoticeGroup.all.rawValue], let allMasked = masked[DYNoticeGroup.all.rawValue] {
+            return max(0, min(allMasked, allRaw - cleared))
+        }
         return parts.reduce(0) { $0 + (masked[$1] ?? 0) }
     }
     /// 退出分类时先在本地把角标清零（立即生效），再去服务端标已读
@@ -472,9 +540,11 @@ final class DYMessageCache: ObservableObject {
     }
 }
 
-/// 本机已读标记：会话 id → 已读到的最新消息 id。最新消息没有超过标记时，列表不显示未读。
+/// 本机已读标记：会话 id → 已读到的最新消息 id（或摘要兜底）。最新消息没有超过标记时，列表不显示未读。
 struct DYConversationReadMarks {
     private var marks: [String: String] = [:]
+    init(marks: [String: String] = [:]) { self.marks = marks }
+    var storage: [String: String] { marks }
     mutating func mark(_ id: String, lastMessageID: String?) {
         let new = lastMessageID ?? ""
         if let old = marks[id], !Self.isNewer(new, than: old) { return }
@@ -503,6 +573,12 @@ struct DYConversationRow: Identifiable, Codable, Equatable {
     let stranger: Bool
     /// 网页 IM 会话类型：1 单聊 / 2 群聊
     var kind: Int?
+
+    /// 本地消红点用的消息水位标识：优先真实 lastMessageID，缺省退回时间与摘要组合（来新消息即变化）
+    var readMarkToken: String {
+        if let lastMessageID, !lastMessageID.isEmpty { return lastMessageID }
+        return "\(time)|\(preview)"
+    }
     /// 单聊对方 sec_uid，用来查关注关系
     var sec: String?
     var observedAt: Double? = nil
@@ -1185,7 +1261,6 @@ struct DYMessagesScreen: View {
                                 .environment(\.dyMineVisible, showingMine)
                                 .environment(\.dyTrailingColumnClaimed, concept)
                                 .safeAreaPadding(.top, messageTopInset)
-                                .padding(.leading, concept && tikTokDock ? conceptReserve : 0)
                                 .padding(edge == .leading ? .leading : .trailing, concept ? 0 : reserve)
                                 .ignoresSafeArea(.container, edges: concept ? .trailing : [])
                                 .opacity(showingMine ? 1 : 0)
@@ -1354,18 +1429,18 @@ struct DYMessagesScreen: View {
     private var conceptMessageRail: some View {
         GeometryReader { screen in
             let h = screen.size.height
-            let rows = showingMine ? 0 : (navigation.isChat ? 5 : 4)
-            let hasBack = !showingMine && navigation.hasDetail
-            // 返回键在分类胶囊上面：整列不能伸进右侧系统状态列（时间 / 信号圈），否则返回键被盖住点不到
+            let rows = showingMine ? 0 : (tikTokDock ? (navigation.hasDetail ? 5 : 4) : (navigation.isChat ? 5 : 4))
+            let hasTopCircle = !showingMine && (tikTokDock ? navigation.isChat : navigation.hasDetail)
+            // 顶上独立圆钮在分类胶囊上面：整列不能伸进系统状态列，否则点不到
             let statusBottom: CGFloat = if #available(iOS 27.1, *) {
                 conceptCapsuleLeft ? (tikTokDock ? messageTopInset : 0) : Self.trailingStatusBottom(screen)
             } else { 0 }
-            let l = Self.conceptRailLayout(height: h, rows: rows, hasBack: hasBack, statusBottom: statusBottom,
+            let l = Self.conceptRailLayout(height: h, rows: rows, hasBack: hasTopCircle, statusBottom: statusBottom,
                                            backGap: theme.media.actionGroupSpacing, items: tikTokDock ? 6 : 5)
             let railHeight = DYConceptRailLayout.verticalPadding * 2 + l.rowHeight * CGFloat(rows) + l.spacing * CGFloat(max(0, rows - 1))
             ZStack(alignment: conceptCapsuleLeft ? .bottomLeading : .bottomTrailing) {
                 VStack(spacing: theme.media.actionGroupSpacing) {
-                    if !showingMine && navigation.hasDetail {
+                    if !showingMine && !tikTokDock && navigation.hasDetail {
                         Button { backFromMessage() } label: {
                             Image(systemName: "chevron.backward")
                                 .font(.title2.weight(.medium))
@@ -1379,6 +1454,25 @@ struct DYMessagesScreen: View {
                         .accessibilityLabel("返回")
                         .accessibilityIdentifier("douyin.messages.back")
                     }
+                    if !showingMine && tikTokDock && navigation.isChat {
+                        Button { showChatOptions = true } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.title2.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                                .frame(width: DYConceptMetrics.width, height: DYConceptMetrics.width)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .accessibilityLabel("更多")
+                        .accessibilityIdentifier("douyin.messages.more")
+                        .popover(isPresented: $showChatOptions) {
+                            if let web = chatModel.web, let id = navigation.chatID {
+                                DYChatOptionsPopover(web: web, conversationID: id) { Task { await readConversations() } }
+                                    .presentationCompactAdaptation(.popover)
+                            }
+                        }
+                    }
                     // 「我的」不放分类胶囊：账号入口在名字旁的倒三角
                     if !showingMine {
                     VStack(spacing: l.spacing) {
@@ -1388,7 +1482,14 @@ struct DYMessagesScreen: View {
                             conceptCategory(.fans, "person", "粉丝", counts[DYNoticeGroup.fans.rawValue] ?? 0, l)
                             conceptCategory(.system, "bell", "系统", counts[DYNoticeGroup.system.rawValue] ?? 0, l)
                             conceptCategory(.stranger, tikTokDock ? "person.crop.circle" : "person.crop.circle.badge.questionmark", "陌生人", strangerBadge, l)
-                            if navigation.isChat {
+                            if tikTokDock {
+                                if navigation.hasDetail {
+                                    conceptRailItem("chevron.backward", "返回", false, 0, id: "douyin.messages.back", l) {
+                                        backFromMessage()
+                                    }
+                                    .disabled(openingChat != nil)
+                                }
+                            } else if navigation.isChat {
                                 conceptRailItem("ellipsis", "更多", showChatOptions, 0, id: "douyin.messages.more", l) { showChatOptions = true }
                                     .popover(isPresented: $showChatOptions) {
                                         if let web = chatModel.web, let id = navigation.chatID {
@@ -1440,8 +1541,9 @@ struct DYMessagesScreen: View {
     private func conceptRailItem(_ icon: String, _ title: String, _ selected: Bool, _ badge: Int, id: String,
                                  _ l: DYConceptRailLayout, action: @escaping () -> Void) -> some View {
         let tint = selected ? theme.accent.color(for: scheme) : theme.media.onMedia.color(for: scheme)
+        let resolvedIcon = (icon.hasSuffix(".fill") || icon == "ellipsis" || icon == "chevron.backward") ? icon : icon + ".fill"
         return Button(action: action) {
-            DYConceptRailLabel(icon: icon.hasSuffix(".fill") || icon == "ellipsis" ? icon : icon + ".fill", text: title, tint: tint,
+            DYConceptRailLabel(icon: resolvedIcon, text: title, tint: tint,
                                scale: l.glyph, number: l.number, iconScale: tikTokDock ? 0.8 : 1)
                 .overlay(alignment: .topTrailing) {
                     if badge > 0 {
@@ -1923,61 +2025,20 @@ struct DYMessagesScreen: View {
 
     @MainActor
     private func markAllRead(generation: Int) async {
-        func active() -> Bool { !Task.isCancelled && cache.scopeGeneration == generation }
-        guard active() else { return }
-        let groups = unreadGroups
+        guard !Task.isCancelled && cache.scopeGeneration == generation else { return }
+        var groups = unreadGroups
         let rows = unreadRows
-        var failed = 0
-        for group in groups {
-            guard active() else { return }
-            do {
-                _ = try await bridge.notices(group: group, maxTime: 0, markRead: true)
-                guard active() else { return }
-                cache.clearCountsLocally([group])
-                cache.updateReadPages(group)
-                counts[group] = 0
-                recent = cache.page(700)?.items ?? recent
-                cache.save()
-            } catch { failed += 1 }
-            try? await Task.sleep(for: .milliseconds(250))
+        guard !groups.isEmpty || !rows.isEmpty || (counts[DYNoticeGroup.all.rawValue] ?? 0) > 0 else { return }
+        if !groups.isEmpty || (counts[DYNoticeGroup.all.rawValue] ?? 0) > 0 {
+            groups.append(DYNoticeGroup.all.rawValue)
         }
-        if active(), !groups.isEmpty, let values = try? await bridge.noticeCounts(), active() {
-            cache.lastNoticeBadge = cache.maskedBadge(values)
-        }
-        for row in rows {
-            guard active() else { return }
-            guard row.id.hasPrefix("conversation:"), row.id.count > "conversation:".count else {
-                failed += 1
-                continue
-            }
-            let id = String(row.id.dropFirst("conversation:".count))
-            let ok: Bool
-            if DYNativeSwitch.markRead.on {
-                do {
-                    try await DYNativeIM.shared.markRead(id, last: nil)
-                    ok = true
-                } catch { ok = false }
-            } else if let web = chatModel.web {
-                ok = await DYChatOpener.reportRead(row.id, web: web)
-            } else { ok = false }
-            guard active() else { return }
-            if ok {
-                // 批处理期间列表若收到更新，保留新消息的角标。
-                let current = cache.snapshot.conversations + cache.strangerRows + cache.unfollowedRows
-                if !current.contains(where: { $0.id == row.id && ($0.lastMessageID != row.lastMessageID || $0.badge != row.badge && !$0.badge.isEmpty) }) {
-                    let updated = cache.markConversationReadLocally(row.id, lastMessageID: row.lastMessageID)
-                    if let i = conversations.firstIndex(where: { $0.id == row.id }),
-                       let item = updated.first(where: { $0.id == row.id }) {
-                        conversations[i].badge = item.badge
-                    }
-                }
-            } else { failed += 1 }
-            try? await Task.sleep(for: .milliseconds(350))
-        }
-        guard active() else { return }
-        let pending = failed > 0 || unreadTotal > 0 || !unreadRows.isEmpty || !unreadGroups.isEmpty
-        DYActionHUD.show(pending ? "仍有未读或未确认的消息" : "已加载的消息已标为已读",
-                         icon: pending ? "exclamationmark.circle" : "checkmark.circle")
+        // 纯本地消红点：不向抖音服务器发送已读请求，不动服务器消息状态
+        _ = cache.muteBadgesLocally(rows: rows, groups: groups)
+        for group in groups { counts[group] = 0 }
+        conversations = cache.applyReadMarks(conversations)
+        let unfollowed = unfollowedConversations
+        if unfollowed != cache.unfollowedRows { cache.unfollowedRows = unfollowed }
+        DYActionHUD.show("已清除本地红点（不动消息）", icon: "checkmark.circle")
     }
 
     private func markChatRead(_ rowID: String, fallbackLast: String?) {
@@ -2272,7 +2333,12 @@ struct DYMessagesScreen: View {
                                         cache.markConversationReadLocally(row.id, lastMessageID: row.lastMessageID)
                                     }
                                 },
-                                onOpeningChanged: { openingChat = $0 ? "stranger" : nil })
+                                onOpeningChanged: { openingChat = $0 ? "stranger" : nil },
+                                onClearedBadges: {
+                                    conversations = cache.applyReadMarks(conversations)
+                                    let unfollowed = unfollowedConversations
+                                    if unfollowed != cache.unfollowedRows { cache.unfollowedRows = unfollowed }
+                                })
                         } else {
                             DYNoticeListScreen(bridge: bridge, route: route, onWeb: onWeb,
                                 onViewedGroup: { group in viewedGroups[route, default: []].insert(group) },
@@ -3960,7 +4026,9 @@ struct DYStrangerListScreen: View {
     var topInset: CGFloat = 0
     var onOpen: ((DYConversationRow) -> Void)? = nil
     var onOpeningChanged: (Bool) -> Void = { _ in }
+    var onClearedBadges: () -> Void = {}
     @ObservedObject private var cache = DYMessageCache.shared
+    @AppStorage(DDChromeMode.storageKey) private var chromeModeRaw = DDChromeMode.defaultRawValue
     @Environment(\.dismiss) private var dismiss
     @State private var status = "正在读取陌生人消息…"
     @State private var opening: String?
@@ -3971,11 +4039,43 @@ struct DYStrangerListScreen: View {
         return (cache.unfollowedRows + cache.strangerRows.filter { !ids.contains($0.id) }).sorted(by: DYConversationRow.byTimeDesc)
     }
 
+    private var unreadStrangerRows: [DYConversationRow] {
+        allRows.filter { !$0.badge.isEmpty && cache.hiddenConversations[$0.id] == nil }
+    }
+
+    private var readAllButton: some View {
+        Button {
+            let targets = unreadStrangerRows
+            guard !targets.isEmpty else { return }
+            _ = cache.muteBadgesLocally(rows: targets, groups: [])
+            onClearedBadges()
+            DYActionHUD.show("已清除本地红点（不动消息）", icon: "checkmark.circle")
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle")
+                Text("全部已读")
+            }
+            .font(.subheadline)
+            .frame(minHeight: 44)
+        }
+        .disabled(unreadStrangerRows.isEmpty)
+        .accessibilityIdentifier("douyin.stranger.readAll")
+    }
+
     @ViewBuilder var body: some View {
         if embedded {
             content.safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    Text(DYMsgRoute.stranger.title).font(.headline).padding(.vertical, 14)
+                    ZStack {
+                        Text(DYMsgRoute.stranger.title).font(.headline).padding(.vertical, 14)
+                        if chromeModeRaw == DDChromeMode.conceptTikTok.rawValue {
+                            HStack {
+                                Spacer(minLength: 0)
+                                readAllButton
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
                     Divider()
                 }
                 .frame(maxWidth: .infinity)
@@ -3983,7 +4083,14 @@ struct DYStrangerListScreen: View {
                 .background(Color.ddBackground)
             }
         } else {
-            content.navigationTitle(DYMsgRoute.stranger.title).navigationBarTitleDisplayMode(.inline)
+            content
+                .navigationTitle(DYMsgRoute.stranger.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if chromeModeRaw == DDChromeMode.conceptTikTok.rawValue {
+                        ToolbarItem(placement: .topBarTrailing) { readAllButton }
+                    }
+                }
         }
     }
 

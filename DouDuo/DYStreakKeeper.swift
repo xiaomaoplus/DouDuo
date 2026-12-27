@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import WebKit
 
 /// 一个「每天要续火花」的会话。只存会话 id（imapi 里的原值，不带 `conversation:` 前缀）和当时的名字，
 /// 名字只用于设置页显示，改了名也不影响发送——发送永远按 id 找会话。
@@ -109,6 +110,60 @@ final class DYStreakKeeper: ObservableObject {
         }
     }
 
+    /// 只读扫描后台私信网页 DOM 中的火花容器，补齐原生私信模式下缓存里缺失的火花数据（不发额外网络请求）。
+    private func syncWebStreaks() async -> [String: DYConversationStreak] {
+        let cache = DYMessageCache.shared
+        var merged: [String: DYConversationStreak] = [:]
+        for row in cache.snapshot.conversations {
+            if let s = row.streak { merged[Self.rawID(row.id)] = s }
+        }
+        guard let web = cache.chatModel.web else { return merged }
+        let js = #"""
+        (() => {
+          const inStranger = e => !!e.closest('[class*="StrangerConversationList"]');
+          const convOf = e => {
+            const k = Object.keys(e).find(k => k.startsWith('__reactFiber'));
+            let f = k ? e[k] : null;
+            for (let i = 0; f && i < 6; i++, f = f.return) if (f.memoizedProps?.conversation) return f.memoizedProps.conversation;
+            return null;
+          };
+          const out = {};
+          for (const e of document.querySelectorAll('[data-e2e="conversation-item"]')) {
+            if (inStranger(e)) continue;
+            const c = convOf(e);
+            const id = typeof c?.id === 'string' && c.id ? c.id : '';
+            if (!id) continue;
+            const flame = e.querySelector('[class*="commonStreakstreakContainer"]');
+            if (!flame) continue;
+            const img = flame.querySelector('img');
+            out[id] = {
+              text: (flame.textContent || '').trim(),
+              icon: img?.src || null,
+              statusLabel: [flame.title, flame.getAttribute('aria-label'), img?.alt, img?.title].filter(Boolean).join(' ')
+            };
+          }
+          return JSON.stringify(out);
+        })()
+        """#
+        if let raw = try? await web.evaluateJavaScript(js) as? String,
+           let data = raw.data(using: .utf8),
+           let scraped = try? JSONDecoder().decode([String: DYConversationStreak].self, from: data),
+           !scraped.isEmpty {
+            var dirty = false
+            for (id, streak) in scraped {
+                merged[id] = streak
+                let fullID = "conversation:" + id
+                if let idx = cache.snapshot.conversations.firstIndex(where: { $0.id == fullID }),
+                   cache.snapshot.conversations[idx].streak != streak {
+                    cache.snapshot.conversations[idx].streak = streak
+                    dirty = true
+                }
+            }
+            if dirty { cache.save() }
+        }
+        return merged
+    }
+
     func selectMatching(today: Bool) async {
         let cache = DYMessageCache.shared
         let generation = cache.scopeGeneration
@@ -120,6 +175,15 @@ final class DYStreakKeeper: ObservableObject {
             cache.scopeGeneration == generation && Calendar.current.isDateInToday(dayStart)
         }
         selectionNote = "正在核对火花…"
+        let syncedStreaks = await syncWebStreaks()
+        guard current() else { return }
+        if !syncedStreaks.isEmpty {
+            for (k, v) in syncedStreaks { badges[k] = v }
+        }
+        guard !syncedStreaks.isEmpty else {
+            selectionNote = "还没读到消息页的火花图标，请先打开一次消息页后再试"
+            return
+        }
         guard let list = try? await DYNativeIM.shared.loadConversations(maxPages: 3), current() else {
             selectionNote = "无法核实会话，名单未改动"; return
         }
@@ -130,33 +194,43 @@ final class DYStreakKeeper: ObservableObject {
         for choice in choices {
             guard current() else { return }
             let id = choice.id
-            guard let c = live[id], c.type == 1, c.mode == 0, !c.hiddenInMainList,
-                  let row = cached[id], !row.stranger, cache.hiddenConversations[row.id] == nil,
-                  let sec = row.sec, (cache.follow[sec] ?? 0) > 0,
-                  row.streak?.explicitlyActive == true else { continue }
-            if today {
-                if hasSucceeded(id) { checkedToday[id] = "今日已续"; continue }
-                selectionNote = "正在核对今日消息：\(choice.name)"
-                let messages = try? await DYNativeIM.shared.recentMessages(c, limit: 30)
-                guard current() else { return }
-                try? await Task.sleep(for: .milliseconds(300))
-                guard let messages, !messages.isEmpty else { checkedToday[id] = "待核实"; continue }
-                let start = dayStart.timeIntervalSince1970 * 1000
-                if messages.contains(where: { $0.sender == uid && !$0.isSystem && Double($0.createdMS) >= start }) {
-                    checkedToday[id] = "今日已发"; continue
+            let streak = syncedStreaks[id] ?? cached[id]?.streak
+            guard streak?.explicitlyActive == true else { continue }
+            let row = cached[id]
+            if let row {
+                guard !row.stranger, !cache.isUnfollowed(row), cache.hiddenConversations[row.id] == nil else { continue }
+            }
+            if let c = live[id] {
+                guard c.type == 1, c.mode == 0, !c.hiddenInMainList else { continue }
+                if today {
+                    if hasSucceeded(id) { checkedToday[id] = "今日已续"; continue }
+                    selectionNote = "正在核对今日消息：\(choice.name)"
+                    let messages = try? await DYNativeIM.shared.recentMessages(c, limit: 30)
+                    guard current() else { return }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard let messages, !messages.isEmpty else { checkedToday[id] = "待核实"; continue }
+                    let start = dayStart.timeIntervalSince1970 * 1000
+                    if messages.contains(where: { $0.sender == uid && !$0.isSystem && Double($0.createdMS) >= start }) {
+                        checkedToday[id] = "今日已发"; continue
+                    }
+                    guard messages.contains(where: { $0.createdMS > 0 && Double($0.createdMS) < start }) else {
+                        checkedToday[id] = "待核实"; continue
+                    }
+                    checkedToday[id] = "今日待续"
                 }
-                guard messages.contains(where: { $0.createdMS > 0 && Double($0.createdMS) < start }) else {
-                    checkedToday[id] = "待核实"; continue
-                }
-                checkedToday[id] = "今日待续"
+            } else {
+                guard !today, row?.kind == 1 else { continue }
             }
             result.append(choice)
         }
         guard current() else { return }
-        guard !result.isEmpty else { selectionNote = "暂无能确认的匹配好友，原名单未改动"; return }
+        guard !result.isEmpty else {
+            selectionNote = today ? "没有需要今日续火花的匹配好友，原名单未改动" : "当前未匹配到带有效火花的好友单聊，原名单未改动"
+            return
+        }
         targets = result
         persistSelection()
-        selectionNote = "已选 \(result.count) 人，未确认状态的会话已跳过"
+        selectionNote = "已基于消息页火花勾选 \(result.count) 人（如有熄灭或漏选可手动微调）"
     }
 
     func clearSelection() {
@@ -214,6 +288,8 @@ final class DYStreakKeeper: ObservableObject {
             choices = cached
             DYLiveModel.log("DDSTREAK reason=fail stage=choices cached=\(cached.count) err=\(error.localizedDescription)")
         }
+        let scraped = await syncWebStreaks()
+        for (k, v) in scraped { freshBadges[k] = v }
         badges = freshBadges
         // 名字刷新回来以后，把已选目标的古字也跟一遍
         for i in targets.indices {

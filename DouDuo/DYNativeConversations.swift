@@ -84,12 +84,12 @@ enum DYNativeConversationSync {
                 index: prev?.index ?? "", stranger: false, kind: c.type,
                 sec: c.type == 1 ? (c.peerSec.isEmpty ? (u?.sec ?? prev?.sec) : c.peerSec) : nil)
             row.observedAt = prev?.observedAt ?? Date().timeIntervalSince1970
-            if cache.isReadLocally(id, lastMessageID: c.last.map(\.id)) { row.badge = "" }
             row.streak = prev?.streak
             row.isPinned = c.pinned
             row.lastMessageTime = lastSec
             row.lastMessageID = c.last.map(\.id)
             row.muted = c.muted
+            if cache.isReadLocally(id, lastMessageID: row.readMarkToken) { row.badge = "" }
             return row
         }
         // 网页才有的陌生人聚合项保留（原生只同步好友 / 普通会话收件箱）

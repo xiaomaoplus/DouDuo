@@ -84,7 +84,7 @@ struct DYStreakTargetsScreen: View {
                 Button("取消全选") { keeper.clearSelection() }
                     .disabled(keeper.targets.isEmpty)
             } footer: {
-                Text("按全部已加载会话筛选，匹配成功会替换原名单。状态不明请手动选择。自动续火花开启时，新名单将用于后续发送。")
+                Text("按消息页已同步的火花筛选好友单聊，匹配成功会替换原名单（如有熄灭或漏选可手动微调）。自动续火花开启时，新名单将用于后续发送。")
             }
             .disabled(loading || keeper.running)
             Section {

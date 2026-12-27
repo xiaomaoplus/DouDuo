@@ -49,6 +49,11 @@ workflows:
           APP="build/DouDuo.xcarchive/Products/Applications/DouDuo.app"
           ls -la "$APP" | head -20
           python3 scripts/package_unsigned.py "$APP" build/ipa
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          for f in build/ipa/*-unsigned.ipa; do
+            BASE="$(basename "$f" -unsigned.ipa)"
+            mv "$f" "build/ipa/${BASE}-V3-${SHORT_SHA}-unsigned.ipa"
+          done
           ls -lh build/ipa/*.ipa
           shasum -a 256 build/ipa/*.ipa
     artifacts:

@@ -69,18 +69,6 @@ final class DYStreakKeeper: ObservableObject {
         text = defaults.string(forKey: Keys.text)
             ?? defaults.string(forKey: Keys.legacyText)
             ?? Self.defaultText
-        if let data = defaults.data(forKey: Keys.targets),
-           let stored = try? JSONDecoder().decode([DYStreakTarget].self, from: data) {
-            targets = stored
-        } else {
-            targets = []
-        }
-        // 2.2.0 是单目标，迁移到多选数组，保证开关状态与目标不断档
-        if targets.isEmpty, let data = defaults.data(forKey: Keys.target),
-           let single = try? JSONDecoder().decode(DYStreakTarget.self, from: data) {
-            targets = [single]
-            if let encoded = try? JSONEncoder().encode(targets) { defaults.set(encoded, forKey: Keys.targets) }
-        }
     }
 
     func setEnabled(_ value: Bool) {
@@ -91,36 +79,130 @@ final class DYStreakKeeper: ObservableObject {
 
     // MARK: - 选中的会话（只一个）
 
+    @Published private(set) var badges: [String: DYConversationStreak] = [:]
+    @Published private(set) var checkedToday: [String: String] = [:]
+    @Published private(set) var selectionNote = ""
+    private var owner: UInt64 = 0
+    private var targetsKey: String { Keys.targets + "." + String(owner) }
+    func syncOwner() {
+        let uid = DYNativeIM.shared.selfUID
+        guard uid != owner else { return }
+        owner = uid
+        choices = []; badges = [:]; checkedToday = [:]; selectionNote = ""
+        retryTask?.cancel(); retryAt = nil; failures = 0; lastResult = nil
+        if let data = defaults.data(forKey: targetsKey),
+           let stored = try? JSONDecoder().decode([DYStreakTarget].self, from: data) {
+            targets = stored
+        } else {
+            targets = []
+            guard uid > 0 else { return }
+            let decoder = JSONDecoder()
+            var old = defaults.data(forKey: Keys.targets).flatMap { try? decoder.decode([DYStreakTarget].self, from: $0) } ?? []
+            if defaults.data(forKey: Keys.targets) == nil, let data = defaults.data(forKey: Keys.target),
+               let single = try? decoder.decode(DYStreakTarget.self, from: data) { old = [single] }
+            // 旧版名单没有账号键。只迁移明确带本账号 UID 的单聊，原始数据保留。
+            targets = old.filter {
+                let parts = $0.id.split(separator: ":")
+                return parts.count == 4 && parts[1] == "1" && (UInt64(parts[2]) == uid || UInt64(parts[3]) == uid)
+            }
+            if let encoded = try? JSONEncoder().encode(targets) { defaults.set(encoded, forKey: targetsKey) }
+        }
+    }
+
+    func selectMatching(today: Bool) async {
+        let cache = DYMessageCache.shared
+        let generation = cache.scopeGeneration
+        let uid = owner
+        guard uid > 0, uid == DYNativeIM.shared.selfUID else { selectionNote = "请登录后刷新会话"; return }
+        let dayStart = Calendar.current.startOfDay(for: Date())
+        func current() -> Bool {
+            !Task.isCancelled && owner == uid && DYNativeIM.shared.selfUID == uid &&
+            cache.scopeGeneration == generation && Calendar.current.isDateInToday(dayStart)
+        }
+        selectionNote = "正在核对火花…"
+        guard let list = try? await DYNativeIM.shared.loadConversations(maxPages: 3), current() else {
+            selectionNote = "无法核实会话，名单未改动"; return
+        }
+        let live = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let cached = Dictionary(cache.snapshot.conversations.map { (Self.rawID($0.id), $0) }, uniquingKeysWith: { a, _ in a })
+        var result: [DYStreakTarget] = []
+        checkedToday = [:]
+        for choice in choices {
+            guard current() else { return }
+            let id = choice.id
+            guard let c = live[id], c.type == 1, c.mode == 0, !c.hiddenInMainList,
+                  let row = cached[id], !row.stranger, cache.hiddenConversations[row.id] == nil,
+                  let sec = row.sec, (cache.follow[sec] ?? 0) > 0,
+                  row.streak?.explicitlyActive == true else { continue }
+            if today {
+                if hasSucceeded(id) { checkedToday[id] = "今日已续"; continue }
+                selectionNote = "正在核对今日消息：\(choice.name)"
+                let messages = try? await DYNativeIM.shared.recentMessages(c, limit: 30)
+                guard current() else { return }
+                try? await Task.sleep(for: .milliseconds(300))
+                guard let messages, !messages.isEmpty else { checkedToday[id] = "待核实"; continue }
+                let start = dayStart.timeIntervalSince1970 * 1000
+                if messages.contains(where: { $0.sender == uid && !$0.isSystem && Double($0.createdMS) >= start }) {
+                    checkedToday[id] = "今日已发"; continue
+                }
+                guard messages.contains(where: { $0.createdMS > 0 && Double($0.createdMS) < start }) else {
+                    checkedToday[id] = "待核实"; continue
+                }
+                checkedToday[id] = "今日待续"
+            }
+            result.append(choice)
+        }
+        guard current() else { return }
+        guard !result.isEmpty else { selectionNote = "暂无能确认的匹配好友，原名单未改动"; return }
+        targets = result
+        persistSelection()
+        selectionNote = "已选 \(result.count) 人，未确认状态的会话已跳过"
+    }
+
+    func clearSelection() {
+        targets = []; selectionNote = ""
+        persistSelection()
+    }
+
     func isSelected(_ conversationID: String) -> Bool {
         targets.contains { $0.id == conversationID }
     }
 
     /// 点同一个＝取消，点别的＝加入。多选：对选中的多个会话都自动续火花。
     func select(_ choice: DYStreakTarget) {
+        guard owner != 0, owner == DYNativeIM.shared.selfUID else { syncOwner(); return }
+        selectionNote = ""
         if let idx = targets.firstIndex(where: { $0.id == choice.id }) {
             targets.remove(at: idx)
         } else {
             targets.append(choice)
         }
-        if let data = try? JSONEncoder().encode(targets) {
-            defaults.set(data, forKey: Keys.targets)
-        } else {
-            defaults.removeObject(forKey: Keys.targets)
-        }
+        persistSelection()
+    }
+
+    private func persistSelection() {
+        guard owner > 0, owner == DYNativeIM.shared.selfUID else { return }
+        if let data = try? JSONEncoder().encode(targets) { defaults.set(data, forKey: targetsKey) }
         scheduleNextRun()
     }
 
     /// 会话候选：优先现拉私信列表（不依赖「信息页打开过」），失败再退本地缓存。
     func loadChoices() async {
+        syncOwner()
+        let generation = DYMessageCache.shared.scopeGeneration
+        var freshBadges: [String: DYConversationStreak] = [:]
         var cached: [DYStreakTarget] = []
         var names: [String: String] = [:]
         for row in DYMessageCache.shared.snapshot.conversations where row.kind == 1 || row.kind == 2 {
             let id = Self.rawID(row.id)
+            freshBadges[id] = row.streak
             names[id] = row.name
             cached.append(DYStreakTarget(id: id, name: row.name))
         }
         do {
             let list = try await DYNativeIM.shared.loadConversations(maxPages: 3)
+            guard generation == DYMessageCache.shared.scopeGeneration else { return }
+            syncOwner()
             var seen = Set<String>()
             let live = list.filter { ($0.type == 1 || $0.type == 2) && seen.insert($0.id).inserted }.map { c in
                 DYStreakTarget(id: c.id, name: c.name.isEmpty ? (names[c.id] ?? "会话 \(c.id.suffix(6))") : c.name)
@@ -128,16 +210,18 @@ final class DYStreakKeeper: ObservableObject {
             choices = live.isEmpty ? cached : live
             DYLiveModel.log("DDSTREAK reason=choices live=\(live.count) cached=\(cached.count)")
         } catch {
+            guard generation == DYMessageCache.shared.scopeGeneration else { return }
             choices = cached
             DYLiveModel.log("DDSTREAK reason=fail stage=choices cached=\(cached.count) err=\(error.localizedDescription)")
         }
+        badges = freshBadges
         // 名字刷新回来以后，把已选目标的古字也跟一遍
         for i in targets.indices {
             if let hit = choices.first(where: { $0.id == targets[i].id }), hit.name != targets[i].name {
                 targets[i] = hit
             }
         }
-        if let data = try? JSONEncoder().encode(targets) { defaults.set(data, forKey: Keys.targets) }
+        if owner > 0, owner == DYNativeIM.shared.selfUID, let data = try? JSONEncoder().encode(targets) { defaults.set(data, forKey: targetsKey) }
     }
 
     /// 缓存里的行 id 带 `conversation:` 前缀，imapi 的会话 id 不带
@@ -192,6 +276,7 @@ final class DYStreakKeeper: ObservableObject {
     /// 启动 / 回前台 / 零点 / 退避到点 都走这里。
     /// 顺序：开关 → 有目标 → 前台 → 原生私信开 → 今天没成功过 → 不在退避中 → 真发。
     func tick(reason: String = "auto") async {
+        syncOwner()
         // 三个静默 return 是 2.2.0 最难查的地方：开关关着/没选会话/不在前台时什么日志都不留，
         // 真机上看起来就像「功能根本没跑」。这里各留一条 reason=，导日志就能直接分辨。
         guard enabled else {
@@ -245,6 +330,7 @@ final class DYStreakKeeper: ObservableObject {
 
     /// 设置页「立即续一次」。跳过零点时刻判断，但仍遵守「今天已确认送达就跳过」。
     func runNow() async {
+        syncOwner()
         guard !running else { return }
         guard !targets.isEmpty else { lastResult = "还没有选择会话"; return }
         guard DYNative.enabled else { lastResult = "需要打开原生私信"; return }
@@ -253,12 +339,14 @@ final class DYStreakKeeper: ObservableObject {
         rollover()
         retryAt = nil
         // 多选：逐个发送
-        for t in targets {
+        for t in targets where !hasSucceeded(t.id) {
             await attempt(t, reason: "manual")
         }
     }
 
     private func attempt(_ t: DYStreakTarget, reason: String) async {
+        let account = owner
+        guard account > 0, account == DYNativeIM.shared.selfUID, isSelected(t.id) else { return }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { lastResult = "先填要发的内容"; return }
 
@@ -307,6 +395,7 @@ final class DYStreakKeeper: ObservableObject {
             backoff(t, why: "recent \(error.localizedDescription)")
             return
         }
+        guard owner == account, account == DYNativeIM.shared.selfUID else { return }
         let todayStart = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000
         let mineToday = recent.filter { $0.sender == me && Double($0.createdMS) >= todayStart && !$0.isSystem }
         // 今天我方发过、而且**对方看得到** → 这条会话今天已经续上了。
@@ -327,6 +416,7 @@ final class DYStreakKeeper: ObservableObject {
                                            clientIDs: Set(recent.map(\.clientID).filter { !$0.isEmpty }))
         // 发送交给后台私信网页的官方输入框（imapi 直发会被风控 KICK 并作废登录）；
         // 只发一次，结果用只读接口回查；没确认就按失败退避，绝不在同一轮补发（免得发两条）
+        guard account == DYNativeIM.shared.selfUID, owner == account, isSelected(t.id) else { return }
         let sentAt = UInt64(Date().timeIntervalSince1970 * 1000)
         // 回查放进 send 里、在后台网页还活着时做：网页一拆，正在路上的发送请求就被掐掉了
         var state: DYIMDelivery = .missing
@@ -335,6 +425,7 @@ final class DYStreakKeeper: ObservableObject {
                                                           since: sentAt, baseline: baseline, attempts: 12)
             return state == .delivered
         }
+        guard owner == account, account == DYNativeIM.shared.selfUID else { return }
         switch outcome {
         case .notSent(let why):
             backoff(t, why: "web \(why)")

@@ -708,10 +708,11 @@ struct DYMessagesScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     @AppStorage(DYConceptMetrics.capsuleLeftKey) private var capsuleLeftSetting = false
-    /// TikTok 概念版仅消息主页将分类胶囊和列表留白移到左侧。
+    /// TikTok 概念版所有消息层级与个人主页为左侧导航留白。
+    private var tikTokDock: Bool { chromeModeRaw == DDChromeMode.conceptTikTok.rawValue }
     private var conceptCapsuleLeft: Bool {
         if chromeModeRaw == DDChromeMode.conceptTikTok.rawValue {
-            return !showingMine && !navigation.hasDetail
+            return true
         }
         return capsuleLeftSetting && chromeModeRaw == DDChromeMode.conceptRail.rawValue
     }
@@ -1166,7 +1167,7 @@ struct DYMessagesScreen: View {
                     let reserve = max(0, Self.railWidth + outer * 2 - column)
                     // 概念：胶囊贴边（离边 6），内容区从屏幕物理右边算，只让出胶囊 + 边距，
                     // 系统竖栏那一列也拿来用；摄像头挖孔 / 横屏刘海另算，取大的
-                    let concept = conceptNav != nil && DDChromeMode.isConceptRail(chromeModeRaw) && edge == .trailing
+                    let concept = conceptNav != nil && DDChromeMode.isConceptRail(chromeModeRaw) && (tikTokDock || edge == .trailing)
                     let conceptReserve = conceptCapsuleLeft ? DYConceptMetrics.trailingReserve
                                                             : Self.conceptTrailingReserve(safe, column: column)
                     ZStack(alignment: edge == .leading ? .leading : .trailing) {
@@ -1184,7 +1185,7 @@ struct DYMessagesScreen: View {
                                 .environment(\.dyMineVisible, showingMine)
                                 .environment(\.dyTrailingColumnClaimed, concept)
                                 .safeAreaPadding(.top, messageTopInset)
-                                // 概念：「我的」整页铺满到屏幕右边，导航胶囊直接浮在上面
+                                .padding(.leading, concept && tikTokDock ? conceptReserve : 0)
                                 .padding(edge == .leading ? .leading : .trailing, concept ? 0 : reserve)
                                 .ignoresSafeArea(.container, edges: concept ? .trailing : [])
                                 .opacity(showingMine ? 1 : 0)
@@ -1322,14 +1323,14 @@ struct DYMessagesScreen: View {
 
     /// 取放得下的最大尺寸：整列（返回键 + 分类胶囊）顶边要落在状态列下沿 + 8 以下
     private static func conceptRailLayout(height h: CGFloat, rows: Int, hasBack: Bool,
-                                          statusBottom: CGFloat, backGap: CGFloat) -> DYConceptRailLayout {
+                                          statusBottom: CGFloat, backGap: CGFloat, items: Int) -> DYConceptRailLayout {
         let base = DYConceptRailLayout.forScreen(height: h, avatar: false)
-        guard hasBack, statusBottom > 0 else { return base }
-        let backExtra = DYConceptMetrics.width + backGap
+        guard items == 6 || (hasBack && statusBottom > 0) else { return base }
+        let backExtra = hasBack ? DYConceptMetrics.width + backGap : 0
         let limit = max(12, statusBottom + 8)
         func fits(_ l: DYConceptRailLayout) -> Bool {
             let capsule = DYConceptRailLayout.verticalPadding * 2 + l.rowHeight * CGFloat(rows) + l.spacing * CGFloat(max(0, rows - 1))
-            let bottom = DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: capsule)
+            let bottom = DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: capsule, items: items)
             return h - bottom - capsule - backExtra >= limit
         }
         if fits(base) { return base }
@@ -1357,10 +1358,10 @@ struct DYMessagesScreen: View {
             let hasBack = !showingMine && navigation.hasDetail
             // 返回键在分类胶囊上面：整列不能伸进右侧系统状态列（时间 / 信号圈），否则返回键被盖住点不到
             let statusBottom: CGFloat = if #available(iOS 27.1, *) {
-                conceptCapsuleLeft ? 0 : Self.trailingStatusBottom(screen)
+                conceptCapsuleLeft ? (tikTokDock ? messageTopInset : 0) : Self.trailingStatusBottom(screen)
             } else { 0 }
             let l = Self.conceptRailLayout(height: h, rows: rows, hasBack: hasBack, statusBottom: statusBottom,
-                                           backGap: theme.media.actionGroupSpacing)
+                                           backGap: theme.media.actionGroupSpacing, items: tikTokDock ? 6 : 5)
             let railHeight = DYConceptRailLayout.verticalPadding * 2 + l.rowHeight * CGFloat(rows) + l.spacing * CGFloat(max(0, rows - 1))
             ZStack(alignment: conceptCapsuleLeft ? .bottomLeading : .bottomTrailing) {
                 VStack(spacing: theme.media.actionGroupSpacing) {
@@ -1386,7 +1387,7 @@ struct DYMessagesScreen: View {
                                             (counts[DYNoticeGroup.comment.rawValue] ?? 0) + (counts[DYNoticeGroup.digg.rawValue] ?? 0), l)
                             conceptCategory(.fans, "person", "粉丝", counts[DYNoticeGroup.fans.rawValue] ?? 0, l)
                             conceptCategory(.system, "bell", "系统", counts[DYNoticeGroup.system.rawValue] ?? 0, l)
-                            conceptCategory(.stranger, "person.crop.circle.badge.questionmark", "陌生人", strangerBadge, l)
+                            conceptCategory(.stranger, tikTokDock ? "person.crop.circle" : "person.crop.circle.badge.questionmark", "陌生人", strangerBadge, l)
                             if navigation.isChat {
                                 conceptRailItem("ellipsis", "更多", showChatOptions, 0, id: "douyin.messages.more", l) { showChatOptions = true }
                                     .popover(isPresented: $showChatOptions) {
@@ -1406,12 +1407,19 @@ struct DYMessagesScreen: View {
                 }
                 .padding(conceptCapsuleLeft ? .leading : .trailing,
                          DYConceptMetrics.edge - (DYRailCapsule.columnWidth - DYConceptMetrics.width) / 2)
-                .padding(.bottom, DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: railHeight))
+                .padding(.bottom, DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: railHeight, items: tikTokDock ? 6 : 5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: conceptCapsuleLeft ? .bottomLeading : .bottomTrailing)
                 .themeShadow(.mediaLabel)
                 if keyboardFrame == nil, let conceptNav {
                     conceptNav(showingMine, liveEntryBadge) { mine in
+                        if tikTokDock && !mine && navigation.hasDetail {
+                            guard !composer.working, openingChat == nil else { return }
+                            let chat = navigation.isChat
+                            openedFromShare = false
+                            navigation = DYMessageNavigation()
+                            if chat { restoreConversationList() }
+                        }
                         withAnimation(.easeOut(duration: 0.18)) { showingMine = mine }
                     }
                 }
@@ -1434,7 +1442,7 @@ struct DYMessagesScreen: View {
         let tint = selected ? theme.accent.color(for: scheme) : theme.media.onMedia.color(for: scheme)
         return Button(action: action) {
             DYConceptRailLabel(icon: icon.hasSuffix(".fill") || icon == "ellipsis" ? icon : icon + ".fill", text: title, tint: tint,
-                               scale: l.glyph, number: l.number)
+                               scale: l.glyph, number: l.number, iconScale: tikTokDock ? 0.8 : 1)
                 .overlay(alignment: .topTrailing) {
                     if badge > 0 {
                         Text(badge > 99 ? "99+" : String(badge))
@@ -2430,7 +2438,8 @@ struct DYMessagesScreen: View {
         const lastMessageTime = Number.isFinite(created) && created > 0 ? (created > 1e11 ? created / 1000 : created) : null;
         const id = stranger ? 'stranger-aggregate' : typeof c?.id === 'string' && c.id ? 'conversation:' + c.id : name + '|' + (avatar || '') + '|' + stranger;
         const flame = e.querySelector('[class*="commonStreakstreakContainer"]');
-        const streak = flame ? {text:flame.textContent.trim(),icon:flame.querySelector('img')?.src || null} : null;
+        const streak = flame ? {text:flame.textContent.trim(),icon:flame.querySelector('img')?.src || null,
+          statusLabel:[flame.title,flame.getAttribute('aria-label'),flame.querySelector('img')?.alt,flame.querySelector('img')?.title].filter(Boolean).join(' ')} : null;
         return { id, name, avatar, preview, time, badge: badgeOf(e), index: String(idx), stranger, streak, lastMessageTime, lastMessageID,
                  isPinned: String(e.className || '').includes('isStickOnTop'),
                  kind: c ? Number(c.type) : null, sec: c?.toParticipantSecUserId || null };
@@ -4070,6 +4079,85 @@ struct DYEdgeSwipeBack: ViewModifier {
 // MARK: - 当前作品转发给抖音朋友
 
 /// 原生转发浮层；官网仅作后台数据与发送桥，登录时才显式进入官网。
+private struct DYBatchForwardPicker: View {
+    @ObservedObject var model: DYForwardWebModel
+    let item: DYAweme
+    @Binding var locked: Set<String>
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen: [DYForwardContact] = []
+    @State private var query = ""
+    @State private var note = ""
+    @State private var progress = ""
+    @State private var working = false
+    @State private var generation = DYMessageCache.shared.scopeGeneration
+    @State private var visible = true
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                DYForwardSearchField(text: $query, autoFocus: false)
+                    .frame(height: 40).padding(.horizontal)
+                List(model.contacts.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { person in
+                    let picked = chosen.contains { $0.id == person.id }
+                    let blocked = locked.contains(person.id) || model.requiresVerification(person, itemURL: item.webURL)
+                    Button {
+                        if picked { chosen.removeAll { $0.id == person.id } }
+                        else { chosen.append(person) }
+                    } label: {
+                        HStack {
+                            CachedAsyncImage(url: person.avatar.flatMap(URL.init(string:))) { $0.resizable().scaledToFill() }
+                                placeholder: { Image(systemName: person.kind == 2 ? "person.2.circle" : "person.circle") }
+                                .frame(width: 42, height: 42).clipShape(Circle())
+                            Text(person.name).lineLimit(1)
+                            Spacer()
+                            if blocked { Text("请核对消息").font(.caption) }
+                            Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(picked ? Color.accentColor : Color.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(working || blocked)
+                }.listStyle(.plain)
+                if !progress.isEmpty { Text(progress).font(.footnote) }
+                HStack {
+                    TextField("捎句话（可选）", text: $note).textFieldStyle(.roundedBorder).disabled(working)
+                    Button("发送（\(chosen.count)）") {
+                        working = true
+                        Task { await sendSelected() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(working || model.sending || chosen.isEmpty)
+                }.padding()
+            }
+            .navigationTitle("已选 \(chosen.count) 人或群聊")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(working) }
+            }
+        }
+        .interactiveDismissDisabled(working)
+        .onDisappear { visible = false }
+    }
+
+    @MainActor private func sendSelected() async {
+        defer { working = false }
+        let recipients = chosen
+        let message = note
+        var success = 0, attempted = 0
+        for person in recipients {
+            guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled else { break }
+            guard !locked.contains(person.id), !model.requiresVerification(person, itemURL: item.webURL),
+                  model.contacts.contains(where: { $0.id == person.id }) else { continue }
+            attempted += 1
+            progress = "正在发送 \(attempted) / \(recipients.count)"
+            locked.insert(person.id)
+            if await model.send(to: person, itemURL: item.webURL, note: message, item: item) != nil { success += 1 }
+            try? await Task.sleep(for: .milliseconds(450))
+        }
+        chosen.removeAll()
+        progress = "成功 \(success) · 失败或待核对 \(attempted - success) · 未发送 \(recipients.count - attempted)"
+    }
+}
+
 struct DYForwardScreen: View {
     @AppStorage(DDChromeMode.key) private var mode = DDChromeMode.classic.rawValue
     private var usesClassicLayout: Bool {
@@ -4096,6 +4184,8 @@ struct DYForwardScreen: View {
     @State private var pickSearched = false
     @State private var panelVisible = false
     @Environment(\.dyForwardCompletion) private var shareCompleted
+    @State private var showBatch = false
+    @State private var batchLocked = Set<String>()
     @State private var showContacts = false
     @State private var groupsOnly = false
     @State private var query = ""
@@ -4169,7 +4259,7 @@ struct DYForwardScreen: View {
                              onContact: selectRecipient,
                              onAction: perform, onClose: { close() },
                              selectedID: nativeSend ? selected?.id : nil, composer: nativeSend ? shareComposer : nil,
-                             onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
+                             onMulti: multiAction, onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
                              contactOverride: webPicker ? pickerRow(avatar: 54) : nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
@@ -4183,7 +4273,7 @@ struct DYForwardScreen: View {
                                      onContact: selectRecipient,
                                      onAction: perform, onClose: { close() },
                                      selectedID: nativeSend ? selected?.id : nil, composer: nativeSend ? shareComposer : nil,
-                                     onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
+                                     onMulti: multiAction, onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
                                      contactOverride: webPicker ? pickerRow(avatar: 60) : nil)
                     .frame(width: max(0, min(560, geo.size.width - 32)))
             }
@@ -4229,7 +4319,7 @@ struct DYForwardScreen: View {
                                      onContact: selectRecipient,
                                      onAction: perform, onClose: { close() },
                                      selectedID: nativeSend ? selected?.id : nil, composer: nativeSend ? shareComposer : nil,
-                                     onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
+                                     onMulti: multiAction, onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
                                      contactOverride: webPicker ? pickerRow(avatar: 60) : nil,
                                      bare: true)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4277,7 +4367,7 @@ struct DYForwardScreen: View {
                                          onContact: selectRecipient,
                                          onAction: perform, onClose: { close() },
                                          selectedID: nativeSend ? selected?.id : nil, composer: nativeSend ? shareComposer : nil,
-                                         onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
+                                         onMulti: multiAction, onMore: nativeSend && !model.contacts.isEmpty ? { groupsOnly = false; query = ""; showContacts = true } : nil,
                                          contactOverride: webPicker ? pickerRow(avatar: 60) : nil,
                                          bare: true, wide: true, typing: keyboard > 0)
                         .fixedSize(horizontal: false, vertical: true)
@@ -4325,6 +4415,9 @@ struct DYForwardScreen: View {
             guard copiedLink else { return }
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             copiedLink = false
+        }
+        .sheet(isPresented: $showBatch) {
+            DYBatchForwardPicker(model: model, item: item, locked: $batchLocked)
         }
         .sheet(isPresented: $showContacts) {
             NavigationStack {
@@ -4531,8 +4624,12 @@ struct DYForwardScreen: View {
                 "font": Double(UIFont.preferredFont(forTextStyle: .subheadline).pointSize),
                 "color": css(.label), "fill": css(.tertiarySystemFill)]
     }
+    private var multiAction: (() -> Void)? {
+        guard nativeSend, accountPrepared, !model.contacts.isEmpty, !model.sending else { return nil }
+        return { showBatch = true }
+    }
     private var shareComposer: AnyView? {
-        guard let selected else { return nil }
+        guard let selected, !batchLocked.contains(selected.id) else { return nil }
         return AnyView(DYForwardCompose(contact: selected, item: item, note: $shareNote, sending: model.sending,
             requiresVerification: model.requiresVerification(selected, itemURL: item.webURL)) {
             // 原生选人、网页代发：点发送立刻收面板，后台发完弹轻提示
@@ -4556,6 +4653,10 @@ struct DYForwardScreen: View {
     }
     private func selectRecipient(_ contact: DYForwardContact) {
         guard !model.sending else { return }
+        guard !batchLocked.contains(contact.id) else {
+            DYActionHUD.show("已处理过，请到消息中核对", icon: "info.circle")
+            return
+        }
         selected = selected?.id == contact.id ? nil : contact
         model.sendIssue = nil
     }

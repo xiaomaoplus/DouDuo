@@ -32,8 +32,8 @@ enum DYConceptMetrics {
     /// 按钮列底边离屏幕底缘：坐在导航胶囊正上方
     static func railBottom(items: Int) -> CGFloat { bottom + navHeight(items: items) + gap }
     /// 概念模式按钮列底边离屏幕底缘：列中心对齐屏幕中心；放不下时坐在导航胶囊（5 格）正上方，绝不压住它
-    static func centeredRailBottom(screenHeight h: CGFloat, railHeight: CGFloat) -> CGFloat {
-        max(railBottom(items: 5), (h - railHeight) / 2)
+    static func centeredRailBottom(screenHeight h: CGFloat, railHeight: CGFloat, items: Int = 5) -> CGFloat {
+        max(railBottom(items: items), (h - railHeight) / 2)
     }
     /// 导航胶囊的黑色玻璃着色（调浅一点，背后画面能透出来）
     static let navTint: Double = 0.45
@@ -79,6 +79,7 @@ enum DYConceptNavSlots {
         Option(id: "messages", title: "信息", icon: "bubble.left.and.bubble.right"),
         Option(id: "mine", title: "我的", icon: "person.crop.circle"),
         Option(id: "douyin.concept.follow", title: "关注", icon: "person.2"),
+        Option(id: "douyin.offline", title: "离线视频", icon: "tray.and.arrow.down.fill"),
         Option(id: "douyin.concept.search", title: "搜索", icon: "magnifyingglass"),
         Option(id: "douyin.concept.immersive", title: "沉浸", icon: "arrow.up.left.and.arrow.down.right"),
         Option(id: "douyin.concept.capsuleLeft", title: "胶囊靠左", icon: "arrow.left.arrow.right"),
@@ -100,6 +101,14 @@ enum DYConceptNavSlots {
         let parts = raw.split(separator: ",").map(String.init)
         return defaults.indices.map { i in i < parts.count && known.contains(parts[i]) ? parts[i] : defaults[i] }
     }
+    @MainActor static func visible(_ raw: String, six: Bool) -> [String] {
+        var ids = decode(raw)
+        let unavailable = six ? "douyin.concept.follow" : "douyin.offline"
+        for i in ids.indices where ids[i] == unavailable {
+            if let replacement = defaults.first(where: { !ids.contains($0) }) { ids[i] = replacement }
+        }
+        return ids
+    }
     static func encode(_ slots: [String]) -> String { slots.joined(separator: ",") }
     @MainActor static func option(_ id: String) -> Option? { options.first { $0.id == id } }
 }
@@ -107,7 +116,9 @@ enum DYConceptNavSlots {
 /// 设置 → 导航胶囊图标：给三格各挑一个
 struct DYConceptNavSlotsScreen: View {
     @AppStorage(DYConceptNavSlots.key) private var raw = DYConceptNavSlots.encode(DYConceptNavSlots.defaults)
-    private var slots: [String] { DYConceptNavSlots.decode(raw) }
+    @AppStorage(DDChromeMode.key) private var dockMode = DDChromeMode.classic.rawValue
+    private var six: Bool { dockMode == DDChromeMode.conceptTikTok.rawValue }
+    private var slots: [String] { DYConceptNavSlots.visible(raw, six: six) }
 
     var body: some View {
         List {
@@ -115,11 +126,14 @@ struct DYConceptNavSlotsScreen: View {
                 DDSettingRow(icon: "house.fill", tint: DDSettingTint.gray, title: "推荐") {
                     Text("固定").font(.subheadline).foregroundStyle(.secondary)
                 }
+                if six {
+                    DDSettingRow(icon: "person.2", tint: DDSettingTint.gray, title: "关注") { Text("固定").foregroundStyle(.secondary) }
+                }
                 ForEach(0..<3, id: \.self) { i in
                     let cur = DYConceptNavSlots.option(slots[i])
-                    DDSettingRow(icon: cur?.icon ?? "questionmark", tint: DDSettingTint.blue, title: "第 \(i + 2) 格") {
-                        Picker("第 \(i + 2) 格", selection: Binding(get: { slots[i] }, set: { set(i, $0) })) {
-                            ForEach(DYConceptNavSlots.options) { o in Label(o.title, systemImage: o.icon).tag(o.id) }
+                    DDSettingRow(icon: cur?.icon ?? "questionmark", tint: DDSettingTint.blue, title: "第 \(i + (six ? 3 : 2)) 格") {
+                        Picker("第 \(i + (six ? 3 : 2)) 格", selection: Binding(get: { slots[i] }, set: { set(i, $0) })) {
+                            ForEach(DYConceptNavSlots.options.filter { six ? $0.id != "douyin.concept.follow" : $0.id != "douyin.offline" }) { o in Label(o.title, systemImage: o.icon).tag(o.id) }
                         }
                         .labelsHidden()
                         .accessibilityIdentifier("settings.navSlot.\(i)")
@@ -204,7 +218,9 @@ struct DYConceptNavCapsule: View {
                 out.append(Entry(id: "follow", title: "关注", icon: channel == .follow ? "person.2.fill" : "person.2",
                                  selected: channel == .follow, action: { onChannel(.follow) }))
             }
-            out += slotIDs.compactMap(slotEntry)
+            out += slotIDs.enumerated().compactMap { index, id in
+                slotEntry(id) ?? slotEntry(DYConceptNavSlots.defaults[index])
+            }
             out.append(moreEntry)
             return out
         } else if channel == nil {
@@ -221,16 +237,7 @@ struct DYConceptNavCapsule: View {
 
     @AppStorage(DYConceptNavSlots.key) private var slotsRaw = DYConceptNavSlots.encode(DYConceptNavSlots.defaults)
     private var slotIDs: [String] {
-        var ids = DYConceptNavSlots.decode(slotsRaw)
-        if showsFollowShortcut {
-            // 原来已自定义关注时，用缺少的默认入口补位，不改用户设置。
-            for i in ids.indices where ids[i] == "douyin.concept.follow" {
-                if let replacement = DYConceptNavSlots.defaults.first(where: { !ids.contains($0) }) {
-                    ids[i] = replacement
-                }
-            }
-        }
-        return ids
+        DYConceptNavSlots.visible(slotsRaw, six: showsFollowShortcut)
     }
 
     private var liveEntry: Entry {
@@ -280,7 +287,7 @@ struct DYConceptNavCapsule: View {
         if !used.contains("mine") {
             lifted.append(DYConceptMoreItem(id: "douyin.concept.mine", title: "我的", icon: mineEntry.icon, action: onMine))
         }
-        return lifted + moreItems.filter { !used.contains($0.id) }
+        return lifted + moreItems.filter { $0.id == "douyin.offline" || !used.contains($0.id) }
     }
 
     private var unreadText: String { unread > 99 ? "99+" : String(unread) }

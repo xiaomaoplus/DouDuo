@@ -57,6 +57,7 @@ struct DYStreakSettingsScreen: View {
                 if let r = keeper.lastResult { Text(r) }
             }
         }
+        .onAppear { keeper.syncOwner() }
         .navigationTitle("自动续火花")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -78,6 +79,18 @@ struct DYStreakTargetsScreen: View {
     var body: some View {
         List {
             Section {
+                Button("全选有火花的人") { batch(false) }
+                Button("全选今日待续") { batch(true) }
+                Button("取消全选") { keeper.clearSelection() }
+                    .disabled(keeper.targets.isEmpty)
+            } footer: {
+                Text("按全部已加载会话筛选，匹配成功会替换原名单。状态不明请手动选择。自动续火花开启时，新名单将用于后续发送。")
+            }
+            .disabled(loading || keeper.running)
+            Section {
+                Text("已选择 \(keeper.targets.count) 个会话")
+                if !keeper.selectionNote.isEmpty { Text(keeper.selectionNote).font(.footnote) }
+                if loading { ProgressView() }
                 if rows.isEmpty {
                     Button {
                         reload()
@@ -96,6 +109,8 @@ struct DYStreakTargetsScreen: View {
                     } label: {
                         HStack(spacing: 12) {
                             Text(row.name).font(.body).lineLimit(1)
+                            if let badge = keeper.badges[row.id] { DYStreakBadge(streak: badge) }
+                            if let state = keeper.checkedToday[row.id] { Text(state).font(.caption) }
                             Spacer(minLength: 8)
                             Image(systemName: keeper.isSelected(row.id) ? "checkmark.circle.fill" : "circle")
                                 .font(.title3)
@@ -104,6 +119,7 @@ struct DYStreakTargetsScreen: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(loading || keeper.running || DYNativeIM.shared.selfUID == 0)
                     .accessibilityIdentifier("settings.streak.row.\(row.id.suffix(6))")
                 }
             } footer: {
@@ -114,6 +130,15 @@ struct DYStreakTargetsScreen: View {
         .navigationTitle("目标会话")
         .navigationBarTitleDisplayMode(.inline)
         .task { reload() }
+    }
+
+    private func batch(_ today: Bool) {
+        guard !loading else { return }
+        loading = true
+        Task {
+            await keeper.selectMatching(today: today)
+            loading = false
+        }
     }
 
     private func reload() {

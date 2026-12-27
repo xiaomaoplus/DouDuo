@@ -371,12 +371,23 @@ enum DYBoostTiming {
 }
 
 /// 根层按钮列：当前页长按加速时淡出。单独订阅 DYBoostRouter，不让整页跟着重算。
+struct DYOfflineHoldKey: PreferenceKey {
+    static var defaultValue: Bool { false }
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let next = nextValue()
+        value = value || next
+    }
+}
+
 struct DDBoostFade<Content: View>: View {
     @ObservedObject private var router = DYBoostRouter.shared
+    var hidesDock = false
     @ViewBuilder var content: () -> Content
     var body: some View {
         content()
             .opacity(router.boosting ? 0 : 1)
+            .allowsHitTesting(!hidesDock || !router.boosting)
+            .accessibilityHidden(hidesDock && router.boosting)
             .animation(.easeOut(duration: 0.15), value: router.boosting)
     }
 }
@@ -848,6 +859,10 @@ struct PlayerPage: View {
                                        playsInsideCover: playsInsideCover, coverLevel: coverLevel)
         }
         .onDisappear {
+            if rateBoost {
+                handleLongPress(false)
+                boost?.boosting = false
+            }
             releaseTouchpad()
             DDScreenAwake.set(playbackID, awake: false)
             DYPlaybackVisibility.shared.report(playbackID, active: false, userPaused: false)
@@ -930,6 +945,7 @@ struct PlayerPage: View {
             guard let p = player, vlc == nil else { return }
             bindSeamlessAudio(to: p, initialPos: p.currentTime().seconds, active: isActive, playing: isPlaying)
         }
+        .preference(key: DYOfflineHoldKey.self, value: offlineContext?.inLibrary == true && isActive && rateBoost && chromeModeRaw == "conceptTikTok")
         .onChange(of: rateBoost) { _, on in boost?.boosting = on }
         // ⚠️ 不能在 current 的 setter 里直接推：setter 常在播放器时间回调里调，那个闭包捕获的是旧的 PlayerPage 副本，
         // 里面的 isActive 是挂回调时的值（预热时 = false）→ 极简模式进度环永远不动。
@@ -1161,7 +1177,10 @@ struct PlayerPage: View {
             if pressing { v.setRate(2); rateBoost = true } else if rateBoost { v.setRate(Float(effectiveRate)); rateBoost = false }
             return
         }
-        guard let p = player else { return }
+        guard let p = player else {
+            if !pressing { rateBoost = false }
+            return
+        }
         DYBoostProbe.begin(pressing ? "on" : "off", mode: "\(seamAudio.mode)", player: p)
         // 之后这一条留在引擎上，松手/再按都是 0ms 变速。所以这里统一走 seamAudio.setRate，不再直接调 AVPlayer.softRate。
         if pressing { rateBoost = true; seamAudio.setRate(2) }
@@ -1297,7 +1316,7 @@ struct PlayerPage: View {
             if !rateBoost, !seeking, offlineBadgeVisible || voiceOver,
                let position = offlinePosition, let offlineContext {
                 DYOfflinePlaybackIndicator(position: position, total: offlineContext.total)
-            } else if actualRate != 1 {
+            } else if actualRate != 1 && !(rateBoost && chromeModeRaw == "conceptTikTok") {
                 playbackSpeedBadge
             }
         }

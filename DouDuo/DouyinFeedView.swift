@@ -2171,6 +2171,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @State private var web: DYWebTarget?
     /// App 内登录页（关注页「登录」等入口）
     @State private var showAppLogin = false
+    @State private var offlineHome = false
+    @State private var offlineMessages = false
     @State private var showSettings = false
     @State private var settingsCoverID = UUID()
     @State var tab: DYTab = {
@@ -2200,7 +2202,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// 先弹页面、动画走完再让视频页退场；弹出时外层视频已经由 pauseAll(.cover) 暂停，不会漏声。
     @State private var messagesCovering = false
     /// 盖在视频上的页面（我的/信息/搜索/作者）打开时，所有视频和直播都停
-    private var overlayOpen: Bool { hashtagFilterPresented || (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)) || showMine || messagesCovering || authorTarget != nil }
+    private var overlayOpen: Bool { offlineHome || hashtagFilterPresented || (showSearch && (!searchIsSplit || searchSession?.presentsVideo == true)) || showMine || messagesCovering || authorTarget != nil }
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     private var chromeMode: DDChromeMode { DDChromeMode(rawValue: chromeModeRaw) ?? .classic }
     @AppStorage(DYConceptMetrics.capsuleLeftKey) private var capsuleLeftSetting = false
@@ -2311,6 +2313,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             if railMode, !(tab == .live && (live.clean || live.entered)), !commentChromeHidden {
                 if tab == .live, layoutAModuleAnchor.active, feedHost.width > 1 {
                     layoutAModuleButton.modifier(DYRailInputLock())
+                } else if chromeMode == .conceptTikTok {
+                    DDBoostFade(hidesDock: true) { conceptNavDock }
                 } else if chromeMode.isConceptRail {
                     conceptNavDock
                 } else if tab == .live, !live.entered {
@@ -2948,6 +2952,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                 onLeft: capsuleOnLeft, showsFollowShortcut: chromeMode == .conceptTikTok)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: capsuleOnLeft ? .bottomLeading : .bottomTrailing)
+                .fullScreenCover(isPresented: $offlineHome) { offlineDestination }
                 .modifier(DYStatusColumnAlign(enabled: alignsConceptToStatusColumn, tag: "nav"))
                 .ignoresSafeArea(.container, edges: capsuleOnLeft ? [.bottom, .leading] : [.bottom, .trailing])
                 .ignoresSafeArea(.keyboard)
@@ -2976,9 +2981,11 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                 onMine: { setMine(true) },
                                 onImmersive: {},
                                 moreItems: conceptRailMoreItems.filter { $0.id != "douyin.concept.immersive" && $0.id != "douyin.dislike" },
-                                onLeft: capsuleOnLeft)
+                                onLeft: chromeMode == .conceptTikTok || capsuleOnLeft,
+                                showsFollowShortcut: chromeMode == .conceptTikTok)
+                .fullScreenCover(isPresented: $offlineMessages) { offlineDestination }
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: capsuleOnLeft ? .bottomLeading : .bottomTrailing)
+                       alignment: (chromeMode == .conceptTikTok || capsuleOnLeft) ? .bottomLeading : .bottomTrailing)
         }
     }
 
@@ -2989,12 +2996,22 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @AppStorage(DYVideoFit.preferenceKey) private var conceptFill = DYVideoFit.defaultFillWidth
 
     /// 概念简洁「更多」对话框：关注 / 搜索 / 沉浸，再接铺满、静音、听书、连播和设置
+    private var offlineDestination: some View {
+        DYOfflineShortcut(bridge: bridge, source: { try await offlineCandidates($0) })
+    }
+
     private var conceptRailMoreItems: [DYConceptMoreItem] {
         var out: [DYConceptMoreItem] = [
             DYConceptMoreItem(id: "douyin.concept.follow", title: "关注", icon: tab == .follow ? "person.2.fill" : "person.2") {
+                if showMessages { showMessages = false }
                 tapChannel(.follow, switchTab: selectTab)
             },
-            DYConceptMoreItem(id: "douyin.concept.search", title: "搜索", icon: "magnifyingglass") { openSearch() },
+            DYConceptMoreItem(id: "douyin.concept.search", title: "搜索", icon: "magnifyingglass") {
+                if showMessages {
+                    showMessages = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { openSearch() }
+                } else { openSearch() }
+            },
             DYConceptMoreItem(id: "douyin.concept.immersive", title: "沉浸", icon: "arrow.up.left.and.arrow.down.right") {
                 withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on = true }
             },
@@ -3021,6 +3038,11 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         ]
         if DYTVKnown.shared.on, let i = out.firstIndex(where: { $0.id == "douyin.plaza" }) {
             out.insert(DYConceptMoreItem(id: "douyin.tvnow", title: "电视", icon: "tv") { NotificationCenter.default.post(name: .dyOpenTVNow, object: nil) }, at: i)
+        }
+        if chromeMode == .conceptTikTok {
+            out.insert(DYConceptMoreItem(id: "douyin.offline", title: "离线视频", icon: "tray.and.arrow.down.fill") {
+                if showMessages { offlineMessages = true } else { offlineHome = true }
+            }, at: out.count - 1)
         }
         // 「更多」里直接两格胶囊换边
         out.insert(DYConceptMoreItem(id: "douyin.concept.capsuleLeft", title: "胶囊靠左",
@@ -4989,8 +5011,11 @@ struct DYUpstreamVideoPage: View {
             VStack(spacing: theme.media.actionGroupSpacing) {
                 if immersed { DYImmersiveExitButton(tint: fg) { setImmersed(false) }.themeShadow(.mediaLabel) }
                 if let onBack {
+                    // 详情返回独立于首页导航；沉浸时由退出沉浸按钮恢复。
                     backButton(fg, onBack).themeShadow(.mediaLabel)
-                        .opacity(chromeHidden ? 0 : 1).allowsHitTesting(!chromeHidden)
+                        .opacity(chromeHidden ? 0 : 1)
+                        .allowsHitTesting(!chromeHidden && !boost.boosting)
+                        .accessibilityHidden(chromeHidden || boost.boosting)
                 }
                 if !chromeMode.bottomActions { conceptColumn(fg) }
             }

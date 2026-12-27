@@ -641,6 +641,49 @@ extension DYRecommendFeedHost {
 }
 
 /// The settings entry uses the standalone player; the recommendation feed owns a separate session.
+struct DYOfflineShortcut: View {
+    let bridge: DouyinBridge
+    let source: (Int) async throws -> [DYAweme]
+    @Environment(\.dismiss) private var dismiss
+    @State private var token = UUID()
+    @State private var playable: Bool?
+    @State private var manage = false
+    @State private var holdingOffline = false
+
+    var body: some View {
+        Group {
+            if let playable {
+                if playable {
+                    DYOfflineLibraryScreen(interactionBridge: bridge, presentation: token)
+                        .onPreferenceChange(DYOfflineHoldKey.self) { holdingOffline = $0 }
+                        .overlay(alignment: .topTrailing) {
+                            Button("管理") { manage = true }
+                                .buttonStyle(.borderedProminent).padding(8)
+                                .opacity(holdingOffline ? 0 : 1)
+                                .allowsHitTesting(!holdingOffline)
+                                .accessibilityHidden(holdingOffline)
+                                .animation(.easeOut(duration: 0.15), value: holdingOffline)
+                        }
+                        .sheet(isPresented: $manage) { manager }
+                } else { manager }
+            } else { ProgressView() }
+        }
+        .task { if playable == nil { playable = !(await DYVideoCache.shared.offlineItems()).isEmpty } }
+        .onDisappear { DDPlayback.shared.endOfflineLibrary(token) }
+    }
+
+    private var manager: some View {
+        NavigationStack {
+            DYOfflineDownloadScreen(candidateSource: source, interactionBridge: bridge)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { if manage { manage = false } else { dismiss() } }
+                    }
+                }
+        }
+    }
+}
+
 struct DYOfflineLibraryScreen: View {
     let interactionBridge: DouyinBridge?
     let presentation: UUID

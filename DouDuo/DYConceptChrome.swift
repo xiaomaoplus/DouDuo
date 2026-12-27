@@ -173,6 +173,7 @@ struct DYConceptNavCapsule: View {
     var onSettings: (() -> Void)? = nil
     /// 胶囊靠屏幕左缘显示（设置里切换；默认靠右）
     var onLeft = false
+    var showsFollowShortcut = false
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     /// 「更多」展开：导航胶囊就地变形成玻璃面板
@@ -199,6 +200,10 @@ struct DYConceptNavCapsule: View {
             // 推荐固定最上、更多固定最下；中间三格按设置「导航胶囊图标」来
             out.append(Entry(id: "recommend", title: "推荐", icon: channel == .recommend ? "house.fill" : "house",
                              selected: channel == .recommend, action: { onChannel(.recommend) }))
+            if showsFollowShortcut {
+                out.append(Entry(id: "follow", title: "关注", icon: channel == .follow ? "person.2.fill" : "person.2",
+                                 selected: channel == .follow, action: { onChannel(.follow) }))
+            }
             out += slotIDs.compactMap(slotEntry)
             out.append(moreEntry)
             return out
@@ -215,7 +220,18 @@ struct DYConceptNavCapsule: View {
     }
 
     @AppStorage(DYConceptNavSlots.key) private var slotsRaw = DYConceptNavSlots.encode(DYConceptNavSlots.defaults)
-    private var slotIDs: [String] { DYConceptNavSlots.decode(slotsRaw) }
+    private var slotIDs: [String] {
+        var ids = DYConceptNavSlots.decode(slotsRaw)
+        if showsFollowShortcut {
+            // 原来已自定义关注时，用缺少的默认入口补位，不改用户设置。
+            for i in ids.indices where ids[i] == "douyin.concept.follow" {
+                if let replacement = DYConceptNavSlots.defaults.first(where: { !ids.contains($0) }) {
+                    ids[i] = replacement
+                }
+            }
+        }
+        return ids
+    }
 
     private var liveEntry: Entry {
         Entry(id: "live", title: "直播", icon: "dot.radiowaves.left.and.right",

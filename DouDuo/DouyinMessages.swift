@@ -444,21 +444,24 @@ final class DYMessageCache: ObservableObject {
         let now = Date()
         for g in groups { justRead[g] = now; snapshot.counts[g] = 0 }
     }
+    func updateReadPages(_ group: Int) {
+        for key in Array(snapshot.pages.keys) {
+            guard var page = snapshot.pages[key] else { continue }
+            for i in page.items.indices {
+                let type = page.items[i].type
+                if key == String(group) || (group == 2 && type == 31) || (group == 3 && type == 41) || (group == 401 && type == 33) {
+                    page.items[i].hasRead = true
+                }
+            }
+            snapshot.pages[key] = page
+        }
+    }
     func markReadAfterExit(_ groups: Set<Int>, bridge: DouyinBridge) async {
         clearCountsLocally(groups)
         for group in groups {
             do {
                 _ = try await bridge.notices(group: group, maxTime: 0, markRead: true)
-                for key in Array(snapshot.pages.keys) {
-                    guard var page = snapshot.pages[key] else { continue }
-                    for i in page.items.indices {
-                        let type = page.items[i].type
-                        if key == String(group) || (group == 2 && type == 31) || (group == 3 && type == 41) || (group == 401 && type == 33) {
-                            page.items[i].hasRead = true
-                        }
-                    }
-                    snapshot.pages[key] = page
-                }
+                updateReadPages(group)
                 DYLiveModel.log("DDNOTICE read-on-exit group=\(group)")
             } catch { DYLiveModel.log("DDNOTICE read-on-exit failed group=\(group)") }
         }
@@ -705,8 +708,13 @@ struct DYMessagesScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     @AppStorage(DYConceptMetrics.capsuleLeftKey) private var capsuleLeftSetting = false
-    /// 设置「胶囊靠左」：信息 / 我的页的胶囊和内容留白跟着换边（TikTok 概念版不参与）
-    private var conceptCapsuleLeft: Bool { capsuleLeftSetting && chromeModeRaw == DDChromeMode.conceptRail.rawValue }
+    /// TikTok 概念版仅消息主页将分类胶囊和列表留白移到左侧。
+    private var conceptCapsuleLeft: Bool {
+        if chromeModeRaw == DDChromeMode.conceptTikTok.rawValue {
+            return !showingMine && !navigation.hasDetail
+        }
+        return capsuleLeftSetting && chromeModeRaw == DDChromeMode.conceptRail.rawValue
+    }
     /// 设置「胶囊靠左」：简洁 / 极简的侧栏换到左边（概念模式另走 conceptCapsuleLeft）
     private var simpleCapsuleLeft: Bool {
         capsuleLeftSetting && (chromeModeRaw == DDChromeMode.rail.rawValue || chromeModeRaw == DDChromeMode.minimal.rawValue)
@@ -821,6 +829,7 @@ struct DYMessagesScreen: View {
     /// 顶部头像栏 = 朋友（互相关注），来自 familiar/atlist，不是粉丝
     @State private var friends: [DYFriend] = []
     @State private var counts: [Int: Int] = [:]
+    @State private var bulkReadTask: Task<Void, Never>?
     @State private var recent: [DYNotice] = []
     @State private var loading = false
     @State private var error: String?
@@ -1125,6 +1134,7 @@ struct DYMessagesScreen: View {
         }
         .onAppear { chatSurfaceActive = true }
         .onDisappear {
+            bulkReadTask?.cancel()
             chatSurfaceActive = false
             // 聊天网页关掉后还常驻（下次秒开）：里面正在放的视频/语音必须停，否则退出信息页还在出声
             DYChatMedia.silence(chatModel.web, reason: "messages-close")
@@ -1890,6 +1900,78 @@ struct DYMessagesScreen: View {
     }
 
     /// 看过的会话：先在本机清掉未读，再请官方私信模块上报已读（失败也不影响本机显示）
+    private var unreadGroups: [Int] {
+        let groups = DYMsgRoute.interactive.readGroups + DYMsgRoute.fans.readGroups
+            + DYMsgRoute.system.readGroups + DYNoticeGroup.at.extraReadGroups + DYNoticeGroup.recommend.extraReadGroups
+        return Set(groups).filter { $0 != 700 && (counts[$0] ?? 0) > 0 }.sorted()
+    }
+
+    private var unreadRows: [DYConversationRow] {
+        var seen = Set<String>()
+        return (conversations + cache.strangerRows + cache.unfollowedRows).filter {
+            !$0.badge.isEmpty && cache.hiddenConversations[$0.id] == nil && seen.insert($0.id).inserted
+        }
+    }
+
+    @MainActor
+    private func markAllRead(generation: Int) async {
+        func active() -> Bool { !Task.isCancelled && cache.scopeGeneration == generation }
+        guard active() else { return }
+        let groups = unreadGroups
+        let rows = unreadRows
+        var failed = 0
+        for group in groups {
+            guard active() else { return }
+            do {
+                _ = try await bridge.notices(group: group, maxTime: 0, markRead: true)
+                guard active() else { return }
+                cache.clearCountsLocally([group])
+                cache.updateReadPages(group)
+                counts[group] = 0
+                recent = cache.page(700)?.items ?? recent
+                cache.save()
+            } catch { failed += 1 }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        if active(), !groups.isEmpty, let values = try? await bridge.noticeCounts(), active() {
+            cache.lastNoticeBadge = cache.maskedBadge(values)
+        }
+        for row in rows {
+            guard active() else { return }
+            guard row.id.hasPrefix("conversation:"), row.id.count > "conversation:".count else {
+                failed += 1
+                continue
+            }
+            let id = String(row.id.dropFirst("conversation:".count))
+            let ok: Bool
+            if DYNativeSwitch.markRead.on {
+                do {
+                    try await DYNativeIM.shared.markRead(id, last: nil)
+                    ok = true
+                } catch { ok = false }
+            } else if let web = chatModel.web {
+                ok = await DYChatOpener.reportRead(row.id, web: web)
+            } else { ok = false }
+            guard active() else { return }
+            if ok {
+                // 批处理期间列表若收到更新，保留新消息的角标。
+                let current = cache.snapshot.conversations + cache.strangerRows + cache.unfollowedRows
+                if !current.contains(where: { $0.id == row.id && ($0.lastMessageID != row.lastMessageID || $0.badge != row.badge && !$0.badge.isEmpty) }) {
+                    let updated = cache.markConversationReadLocally(row.id, lastMessageID: row.lastMessageID)
+                    if let i = conversations.firstIndex(where: { $0.id == row.id }),
+                       let item = updated.first(where: { $0.id == row.id }) {
+                        conversations[i].badge = item.badge
+                    }
+                }
+            } else { failed += 1 }
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        guard active() else { return }
+        let pending = failed > 0 || unreadTotal > 0 || !unreadRows.isEmpty || !unreadGroups.isEmpty
+        DYActionHUD.show(pending ? "仍有未读或未确认的消息" : "已加载的消息已标为已读",
+                         icon: pending ? "exclamationmark.circle" : "checkmark.circle")
+    }
+
     private func markChatRead(_ rowID: String, fallbackLast: String?) {
         guard DYNativeChat.enabled, rowID.hasPrefix("conversation:") else { return }
         let seen = nativeChat.conversationID == String(rowID.dropFirst("conversation:".count))
@@ -1911,7 +1993,7 @@ struct DYMessagesScreen: View {
             return
         }
         guard let web = chatModel.web else { return }
-        Task { await DYChatOpener.reportRead(rowID, web: web) }
+        Task { _ = await DYChatOpener.reportRead(rowID, web: web) }
     }
 
     /// 主私信网页一直没连上：另开一张后台私信网页代发（同续火花），网页还活着时回查送达再拆
@@ -2409,6 +2491,26 @@ struct DYMessagesScreen: View {
             HStack {
                 Text("消息").font(compactSidebar ? .headline : .title2.weight(.semibold))
                 Spacer(minLength: 0)
+                if chromeModeRaw == DDChromeMode.conceptTikTok.rawValue && !navigation.hasDetail && !showingMine {
+                    Button {
+                        guard bulkReadTask == nil else { return }
+                        let generation = cache.scopeGeneration
+                        bulkReadTask = Task { @MainActor in
+                            defer { bulkReadTask = nil }
+                            await markAllRead(generation: generation)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if bulkReadTask != nil { ProgressView().controlSize(.small) }
+                            else { Image(systemName: "checkmark.circle") }
+                            Text(bulkReadTask == nil ? "全部已读" : "处理中")
+                        }
+                        .font(.subheadline)
+                        .frame(minHeight: 44)
+                    }
+                    .disabled(bulkReadTask != nil || (unreadTotal == 0 && unreadGroups.isEmpty && unreadRows.isEmpty))
+                    .accessibilityIdentifier("douyin.messages.readAll")
+                }
             }
             .padding(.horizontal, 20)
             .frame(height: theme.messages.headerHeight)
@@ -3595,8 +3697,9 @@ enum DYChatOpener {
     }
 
     /// 经官方私信模块上报会话已读（找不到模块或会话就算了，本机已读标记照常生效）
-    static func reportRead(_ rowID: String, web: WKWebView) async {
-        guard rowID.hasPrefix("conversation:") else { return }
+    @discardableResult
+    static func reportRead(_ rowID: String, web: WKWebView) async -> Bool {
+        guard rowID.hasPrefix("conversation:") else { return false }
         let js = DYForwardWebModel.officialRuntimeJS + #"""
         const o = window.__ddOfficialIM?.();
         let sdk = null;
@@ -3610,6 +3713,7 @@ enum DYChatOpener {
         let id = String(rowID.dropFirst("conversation:".count))
         let r = (try? await web.callAsyncJavaScript(js, arguments: ["id": id], contentWorld: .page)) as? String ?? "error"
         DYLiveModel.log("DDNATIVECHAT mark-read \(r)")
+        return r == "ok"
     }
 
     static var lastSteps = ""

@@ -2884,7 +2884,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             let navHidden = hidesConceptNavForLandscape
             let place = DYConceptRailPlacement.make(
                 height: h, statusBottom: capsuleOnLeft ? 0 : DYConceptRailPlacement.statusBottom(screen), extra: 0,
-                floor: DYConceptMetrics.railBottom(items: 5))
+                floor: DYConceptMetrics.railBottom(items: chromeMode == .conceptTikTok ? 6 : 5))
             let layout = navHidden ? DYConceptRailLayout.fitting(h - 24, avatar: false) : place.layout
             DDBoostFade {
                 if let actions { actions.id(entry.map { "\($0.tab)-\($0.id)" } ?? "live-channel") }
@@ -2945,7 +2945,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                 onMine: { openMineFromMenu() },
                                 onImmersive: { withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on = false } },
                                 moreItems: conceptRailMoreItems, progressRing: tab != .live,
-                                onLeft: capsuleOnLeft)
+                                onLeft: capsuleOnLeft, showsFollowShortcut: chromeMode == .conceptTikTok)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: capsuleOnLeft ? .bottomLeading : .bottomTrailing)
                 .modifier(DYStatusColumnAlign(enabled: alignsConceptToStatusColumn, tag: "nav"))

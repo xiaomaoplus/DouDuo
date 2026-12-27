@@ -1,0 +1,56 @@
+workflows:
+  unsigned-ios:
+    name: DouDuo unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "27.1"
+    scripts:
+      - name: Prepare dependencies
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v xcodegen || brew install xcodegen
+          sh scripts/fetch-vlckit.sh
+          xcodegen generate
+      - name: Archive without signing
+        script: |
+          set -eo pipefail
+          mkdir -p build
+          xcodebuild \
+            -project DouDuo.xcodeproj \
+            -scheme DouDuo \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/DouDuo.xcarchive \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            archive > build.log 2>&1 || {
+              echo "::error::编译失败，下面是诊断信息"
+              echo "===== build.log 总行数 ====="
+              wc -l build.log || true
+              echo "===== error 行（全部，不截断）====="
+              grep -nE "(: error:|fatal error|Failed frontend|Stack dump|submit a bug|Segmentation|signal|Assertion|PLEASE)" build.log | head -200 || true
+              echo "===== 日志尾部 ====="
+              tail -200 build.log
+              exit 1
+            }
+          tail -20 build.log
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP="build/DouDuo.xcarchive/Products/Applications/DouDuo.app"
+          ls -la "$APP" | head -20
+          python3 scripts/package_unsigned.py "$APP" build/ipa
+          ls -lh build/ipa/*.ipa
+          shasum -a 256 build/ipa/*.ipa
+    artifacts:
+      - build/ipa/*.ipa
+      - build.log

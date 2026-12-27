@@ -4028,7 +4028,7 @@ struct DYStrangerListScreen: View {
     var onOpeningChanged: (Bool) -> Void = { _ in }
     var onClearedBadges: () -> Void = {}
     @ObservedObject private var cache = DYMessageCache.shared
-    @AppStorage(DDChromeMode.storageKey) private var chromeModeRaw = DDChromeMode.defaultRawValue
+    @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     @Environment(\.dismiss) private var dismiss
     @State private var status = "正在读取陌生人消息…"
     @State private var opening: String?

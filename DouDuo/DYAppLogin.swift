@@ -496,6 +496,7 @@ final class DYLoginPage: NSObject, ObservableObject, WKNavigationDelegate {
             if web == nil || web != DYCookieJar.shared.value("sessionid") {
                 DYCookieJar.dropNativeSession(reason: "web-login")
             }
+            DYStreakKeeper.shared.noteFreshLogin()
             DYAccountStore.sessionDidChange()
             // 以前只有进「我的」页拉到资料才会 remember，登录页直接关掉/换账号时本机没有快照，
             // 之后 cookie 一被清就无从恢复。这里登录成功当场存一份。

@@ -1,7 +1,6 @@
 import SwiftUI
 
 /// 「更多 → 设置 → 私信 → 自动续火花」
-/// 界面只留三样：一个开关、一个目标会话、「立即续一次」。判断和重试全在 `DYStreakKeeper` 里。
 struct DYStreakSettingsScreen: View {
     @StateObject private var keeper = DYStreakKeeper.shared
     @State private var busy = false
@@ -10,18 +9,26 @@ struct DYStreakSettingsScreen: View {
         List {
             Section {
                 DDSettingRow(icon: "flame.fill", tint: DDSettingTint.orange, title: "每日自动续火花",
-                             subtitle: "对准的会话每天一条，启动和回前台补做") {
+                             subtitle: keeper.after22Only ? "22:00 后前台刷视频时低频自动补续" : "前台空闲时低频自动补续") {
                     Toggle("每日自动续火花", isOn: Binding(get: { keeper.enabled },
                                                        set: { keeper.setEnabled($0) }))
                         .labelsHidden().tint(Color(uiColor: .systemGreen))
                         .accessibilityIdentifier("settings.streak.enabled")
                 }
-                TextField("要发的内容", text: $keeper.text)
+                DDSettingRow(icon: "moon.stars.fill", tint: DDSettingTint.blue, title: "仅 22:00 后自动续",
+                             subtitle: "白天正常聊过的自动跳过，减少发送量") {
+                    Toggle("仅 22:00 后自动续", isOn: Binding(get: { keeper.after22Only },
+                                                          set: { keeper.setAfter22Only($0) }))
+                        .labelsHidden().tint(Color(uiColor: .systemGreen))
+                        .accessibilityIdentifier("settings.streak.after22")
+                }
+                TextField("要发的内容（可用 / 分隔多句随机发）", text: $keeper.text)
                     .textFieldStyle(.plain)
                     .accessibilityIdentifier("settings.streak.text")
             } header: { Text("自动续火花") } footer: {
-                Text("选中的多个会话都生效。成功以「服务端回执 + 对方可见」为准，没确认就不算成功；"
-                     + "失败按 30 秒 / 2 分钟 / 10 分钟退避重试。自动发消息属于平台不鼓励的行为，请自己把握频率。")
+                Text("支持用「/」分隔多句候选（如 Halo～ / 打个卡 / 晚安～），每次随机挑一句；"
+                     + "每人随机间隔 20～55 秒，复用单张常驻私信页自然发送，不刷底层接口。"
+                     + "新登录 30 分钟内受保护不自动发；遇登录异常立即熔断停发，不会自动重试。")
             }
 
             Section {
@@ -46,12 +53,12 @@ struct DYStreakSettingsScreen: View {
                     }
                 } label: {
                     HStack {
-                        Text("立即续一次").foregroundStyle(.primary)
+                        Text(keeper.running ? "正在执行续火花…" : "立即续一次（测试）").foregroundStyle(.primary)
                         Spacer()
-                        if busy { ProgressView() }
+                        if busy || keeper.running { ProgressView() }
                     }
                 }
-                .disabled(busy || keeper.targets.isEmpty)
+                .disabled(busy || keeper.running || keeper.targets.isEmpty)
                 .accessibilityIdentifier("settings.streak.run")
             } footer: {
                 if let r = keeper.lastResult { Text(r) }
@@ -63,7 +70,7 @@ struct DYStreakSettingsScreen: View {
     }
 }
 
-/// 选多个要续火花的会话。列表直接读私信接口（不用先打开「信息」页），读不到再退本地缓存。
+/// 选多个要续火花的会话。优先读取本地已同步会话缓存，缓存为空再回退拉取。
 struct DYStreakTargetsScreen: View {
     @StateObject private var keeper = DYStreakKeeper.shared
     @State private var loading = false
@@ -72,7 +79,6 @@ struct DYStreakTargetsScreen: View {
     private var rows: [DYStreakTarget] {
         let all = keeper.choices
         let filtered = query.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(query) }
-        // 已选中的排最前，便于确认
         return filtered.filter { keeper.isSelected($0.id) } + filtered.filter { !keeper.isSelected($0.id) }
     }
 
@@ -84,7 +90,7 @@ struct DYStreakTargetsScreen: View {
                 Button("取消全选") { keeper.clearSelection() }
                     .disabled(keeper.targets.isEmpty)
             } footer: {
-                Text("按消息页已同步的火花筛选好友单聊，匹配成功会替换原名单（如有熄灭或漏选可手动微调）。自动续火花开启时，新名单将用于后续发送。")
+                Text("按消息页已同步的火花筛选好友单聊，匹配成功会替换原名单（如有熄灭或漏选可手动微调）。建议首次测试先只勾 2～3 人观察。")
             }
             .disabled(loading || keeper.running)
             Section {
@@ -119,11 +125,11 @@ struct DYStreakTargetsScreen: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(loading || keeper.running || DYNativeIM.shared.selfUID == 0)
+                    .disabled(loading || keeper.running || keeper.resolvedSelfUID == 0)
                     .accessibilityIdentifier("settings.streak.row.\(row.id.suffix(6))")
                 }
             } footer: {
-                Text("多选：点同一个取消，点别的加入。支持单聊和群聊；对方还没回过消息的陌生人单聊不发。")
+                Text("多选：点同一个取消，点别的加入。支持单聊和群聊；自动发送需在首页刷视频时（未停留在消息页）进行。")
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索会话")

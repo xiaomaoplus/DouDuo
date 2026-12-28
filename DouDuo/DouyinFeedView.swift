@@ -2436,7 +2436,13 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             DouyinWebScreen(start: t.url)
         }
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
-        .modifier(DYSessionLostAlert { showAppLogin = true })
+        .modifier(DYSessionLostAlert {
+            Task { @MainActor in
+                DYStreakKeeper.shared.abortForSessionLoss(reason: "relogin-alert")
+                await DYAccountStore.shared.signOut(forget: false)
+                showAppLogin = true
+            }
+        })
         // 不在 onDismiss 里复位 messagesStartOnMine：关掉信息页马上点「我的」时，上一次的 onDismiss 晚于新的打开才到，
         // 会把刚设好的 true 改回 false，结果进了信息页。每个入口打开时自己设好这个值。
         .fullScreenCover(isPresented: $showMessages, onDismiss: { DDPlayback.shared.releaseCover() }) {
@@ -3949,7 +3955,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             DouyinWebScreen(start: t.url)
         }
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
-        .modifier(DYSessionLostAlert { showAppLogin = true })
+        .modifier(DYSessionLostAlert {
+            Task { @MainActor in
+                DYStreakKeeper.shared.abortForSessionLoss(reason: "relogin-alert")
+                await DYAccountStore.shared.signOut(forget: false)
+                showAppLogin = true
+            }
+        })
         .onChange(of: bridge.followSession) { _, _ in
             followList.resetModel()
             followCurrentID = nil

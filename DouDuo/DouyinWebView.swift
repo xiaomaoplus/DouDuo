@@ -203,6 +203,10 @@ final class DouyinWebModel: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard let url = action.request.url, let scheme = url.scheme?.lowercased() else {
             decisionHandler(.cancel); return
         }
+        if url.path.lowercased().contains("/passport/web/logout") || url.path.lowercased().contains("/passport/user/logout") {
+            DYLiveModel.log("DDSESSION blocked nav logout url=\(url.path)")
+            decisionHandler(.cancel); return
+        }
         if let onUserLink, action.targetFrame?.isMainFrame != false, let sec = Self.userSecUid(from: url) {
             decisionHandler(.cancel)
             DYLiveModel.log("DDMSGUSER intercept nav sec=\(sec.prefix(12))")
@@ -572,13 +576,12 @@ struct DouyinWebContainer: UIViewRepresentable {
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         DYTrustLogin.install(in: cfg)   // 网页版里登录后弹「是否保存登录信息？」也默认点「保存」
+        DYLogoutBlock.install(in: cfg)  // 所有内嵌/后台抖音网页统一拦死自动调登出接口，防止后台抢跑作废凭据
         // 聊天页点分享视频 → 抽 aweme_id 发给 App（只在 /chat 页生效）
         cfg.userContentController.addUserScript(
             WKUserScript(source: ddVideoTapHookJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // 信息里的图片本地缓存：ddimg:// 由 App 供图，键只认路径（签名变化也能命中）
         if isChat {
-            // 实证：后台私信页开页 2 秒内自己发了 passport/web/logout，App 原生没有调用登出
-            DYLogoutBlock.install(in: cfg)
             cfg.setURLSchemeHandler(DYChatImageSchemeHandler(), forURLScheme: DYChatImageCache.scheme)
             cfg.userContentController.addUserScript(
                 WKUserScript(source: DYChatImageRewrite.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))

@@ -52,7 +52,7 @@ workflows:
           SHORT_SHA="$(git rev-parse --short HEAD)"
           for f in build/ipa/*-unsigned.ipa; do
             BASE="$(basename "$f" -unsigned.ipa)"
-            mv "$f" "build/ipa/${BASE}-V3-${SHORT_SHA}-unsigned.ipa"
+            mv "$f" "build/ipa/${BASE}-V4-${SHORT_SHA}-unsigned.ipa"
           done
           ls -lh build/ipa/*.ipa
           shasum -a 256 build/ipa/*.ipa

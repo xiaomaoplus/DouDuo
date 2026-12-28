@@ -4247,21 +4247,47 @@ private struct DYBatchForwardPicker: View {
 
     @MainActor private func sendSelected() async {
         defer { working = false }
-        let recipients = chosen
+        let eligible = chosen.filter { person in
+            !locked.contains(person.id) &&
+            !model.requiresVerification(person, itemURL: item.webURL) &&
+            model.contacts.contains(where: { $0.id == person.id })
+        }
+        let total = chosen.count
         let message = note
         var success = 0, attempted = 0
-        for person in recipients {
+        var abortedForAuth = false
+
+        for (idx, person) in eligible.enumerated() {
             guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled else { break }
-            guard !locked.contains(person.id), !model.requiresVerification(person, itemURL: item.webURL),
-                  model.contacts.contains(where: { $0.id == person.id }) else { continue }
+            if await DYSessionWatch.shared.currentIsRevoked() {
+                abortedForAuth = true
+                break
+            }
             attempted += 1
-            progress = "正在发送 \(attempted) / \(recipients.count)"
+            progress = "正在发送 \(attempted) / \(eligible.count)：\(person.name)"
             locked.insert(person.id)
-            if await model.send(to: person, itemURL: item.webURL, note: message, item: item) != nil { success += 1 }
-            try? await Task.sleep(for: .milliseconds(450))
+            if await model.send(to: person, itemURL: item.webURL, note: message, item: item) != nil {
+                success += 1
+            } else if model.loginRequired || model.message.contains("重新登录") || model.message.contains("请先登录") {
+                abortedForAuth = true
+                break
+            }
+            if idx + 1 < eligible.count {
+                let delay = Int.random(in: 5...15)
+                for left in stride(from: delay, through: 1, by: -1) {
+                    guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled else { break }
+                    progress = "已处理 \(attempted)/\(eligible.count)（成功 \(success)），随机等待 \(left) 秒后发下一位…"
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
         }
-        chosen.removeAll()
-        progress = "成功 \(success) · 失败或待核对 \(attempted - success) · 未发送 \(recipients.count - attempted)"
+        chosen.removeAll { locked.contains($0.id) }
+        let remaining = total - attempted
+        if abortedForAuth {
+            progress = "检测到登录状态异常已停止：成功 \(success) · 待核对 \(attempted - success) · 未发送 \(remaining)"
+        } else {
+            progress = "成功 \(success) · 失败或待核对 \(attempted - success) · 未发送 \(remaining)"
+        }
     }
 }
 

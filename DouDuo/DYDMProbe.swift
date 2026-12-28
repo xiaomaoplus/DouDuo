@@ -762,7 +762,34 @@ final class DYChatWebSession {
     private var lastWindow = -1
     private var pendingRoute: (seq: Int, id: String)?
     private var expectingRouteSeq: Int?
+    private(set) var backgroundSending = false
     private let chatURL = URL(string: "https://www.douyin.com/chat")!
+
+    /// 借用后台常驻的那张正常尺寸 /chat 网页做低噪声发送（不新建第二张 /chat）。
+    /// 用户正在看消息页时返回 nil（礼让前台，不抢焦点和路由）。
+    func borrowBackgroundWebForSend() async -> WKWebView? {
+        let cache = DYMessageCache.shared
+        await cache.prepare()
+        guard cache.hasSession, !messagesVisible, !backgroundSending else { return nil }
+        if cache.chatModel.web == nil {
+            ensureWeb(cache.chatModel)
+        }
+        place()
+        guard let web = cache.chatModel.web, !messagesVisible else { return nil }
+        backgroundSending = true
+        parkedQuiet = nil
+        applyParkedQuiet(web, parked: false)
+        return web
+    }
+
+    func releaseBackgroundWebAfterSend() {
+        guard backgroundSending else { return }
+        backgroundSending = false
+        if let web = DYMessageCache.shared.chatModel.web, !messagesVisible {
+            parkedQuiet = nil
+            applyParkedQuiet(web, parked: true)
+        }
+    }
 
     func attachPark(_ view: UIView, scheme: ColorScheme) {
         if DDPerfExperiment.off("CHATPARK") { return }
@@ -837,8 +864,8 @@ final class DYChatWebSession {
                 arguments: ["gen": gen, "epoch": currentEpoch], contentWorld: .page)
             let window = web.window == nil ? 0 : 1
             DYLiveModel.log("DDDM nav finish window=\(window)")
-            // 新页面加载完冻结状态丢了：还挂在后台就重新冻结
-            if !messagesVisible { parkedQuiet = nil; applyParkedQuiet(web, parked: true) }
+            // 新页面加载完冻结状态丢了：还挂在后台且不在后台发送时重新冻结
+            if !messagesVisible && !backgroundSending { parkedQuiet = nil; applyParkedQuiet(web, parked: true) }
         }
     }
 
@@ -960,7 +987,7 @@ final class DYChatWebSession {
             return
         }
         if web.superview !== target { target.addSubview(web) }
-        applyParkedQuiet(web, parked: holder != "messages")
+        applyParkedQuiet(web, parked: holder != "messages" && !backgroundSending)
         if holder == "messages" {
             web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             web.frame = target.bounds

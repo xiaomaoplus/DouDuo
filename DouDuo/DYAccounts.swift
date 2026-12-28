@@ -98,6 +98,7 @@ final class DYAccountStore: ObservableObject {
         let restored = await Self.restoreWebStorage(extras.webStorage)
         currentID = account.id
         persist()
+        DYStreakKeeper.shared.noteFreshLogin()
         Self.clearAccountCaches()
         DYLiveModel.log("DDACCOUNT switch uid=…\(account.id.suffix(4)) cookies=\(cookies.count) \(extras.logSummary) webRestored=\(restored.map(String.init) ?? "fail")")
         #if DEBUG

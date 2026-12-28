@@ -18,6 +18,38 @@ enum DYLogoutBlock {
     static let identifier = "dd-block-web-logout-v1"
     /// WebKit 内容规则：url-filter 是正则，JSON 里 `\\.` 即正则的字面点
     static let rules = #"[{"trigger":{"url-filter":"douyin\\.com/passport/web/logout"},"action":{"type":"block"}}]"#
+    /// 同步注入到 atDocumentStart 的零延迟登出拦截脚本：弥补 WKContentRuleList 冷启动异步编译未完成前的抢跑窗口
+    static let syncBlockJS = #"""
+    (() => {
+      if (window.__ddLogoutBlocked) return;
+      window.__ddLogoutBlocked = true;
+      const isLogout = u => /passport\/(web|user)\/logout/i.test(String((u && u.url) || u || ''));
+      const origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        window.fetch = function(u) {
+          if (isLogout(u)) return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          return origFetch.apply(this, arguments);
+        };
+      }
+      const origOpen = XMLHttpRequest.prototype.open;
+      const origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(m, u) {
+        this.__ddBlockLogout = isLogout(u);
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function() {
+        if (this.__ddBlockLogout) return;
+        return origSend.apply(this, arguments);
+      };
+      if (typeof navigator.sendBeacon === 'function') {
+        const origBeacon = navigator.sendBeacon.bind(navigator);
+        navigator.sendBeacon = function(u, d) {
+          if (isLogout(u)) return true;
+          return origBeacon(u, d);
+        };
+      }
+    })();
+    """#
 
     @MainActor private static var list: WKContentRuleList?
     @MainActor private static var waiting: [WeakController] = []
@@ -41,8 +73,11 @@ enum DYLogoutBlock {
         }
     }
 
-    /// 后台网页的配置里挂上拦截；规则还没编译完就记下来，编译完补挂
+    /// 后台网页的配置里挂上拦截：先同步挂 atDocumentStart 脚本（0 毫秒防抢跑），再挂系统级规则列表双保险
     @MainActor static func install(in cfg: WKWebViewConfiguration) {
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: syncBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        )
         if let list { cfg.userContentController.add(list); return }
         waiting.append(WeakController(cfg.userContentController))
         prepare()
@@ -103,6 +138,7 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
                     DYLiveModel.log("DDSESSION restored from keychain, no prompt")
                     self.last = .some(await DYLoginState.sessionValue())
                 } else {
+                    DYStreakKeeper.shared.abortForSessionLoss(reason: "cookie-lost")
                     NotificationCenter.default.post(name: .dySessionLost, object: nil)
                 }
             }
@@ -189,6 +225,7 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
         let healthy = lastHealthy.map { "\(Int(at.timeIntervalSince($0)))s" } ?? "-"
         let recent = writes.map { "\($0.name)@\(Int(at.timeIntervalSince($0.at)))s" }.joined(separator: ",")
         DYLiveModel.log("DDSESSION revoked by server (cookie present) src=\(source.rawValue) lastOK=\(healthy) writes=\(recent.isEmpty ? "-" : recent)")
+        DYStreakKeeper.shared.abortForSessionLoss(reason: "server-revoked")
         if notify { NotificationCenter.default.post(name: .dySessionLost, object: DYSessionLostAlert.revoked) }
         return true
     }

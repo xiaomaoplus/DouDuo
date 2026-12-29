@@ -943,11 +943,6 @@ struct PlayerPage: View {
             guard let p = player, vlc == nil else { return }
             bindSeamlessAudio(to: p, initialPos: p.currentTime().seconds, active: isActive, playing: isPlaying)
         }
-        .onChange(of: spatialAudio) { _, on in
-            if let it = player?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
-            if let it = nextPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
-            if let it = hdPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
-        }
         .preference(key: DYOfflineHoldKey.self, value: offlineContext?.inLibrary == true && isActive && rateBoost && chromeModeRaw == "conceptTikTok")
         .onChange(of: rateBoost) { _, on in boost?.boosting = on }
         // ⚠️ 不能在 current 的 setter 里直接推：setter 常在播放器时间回调里调，那个闭包捕获的是旧的 PlayerPage 副本，
@@ -1132,6 +1127,15 @@ struct PlayerPage: View {
             }
             // 不再铺首帧图/封面临时顶替：出帧前就是纯黑，出帧即真画面
         }
+        .onChange(of: spatialAudio) { _, on in
+            applySpatialAudioPreference(on)
+        }
+    }
+
+    private func applySpatialAudioPreference(_ on: Bool) {
+        if let it = player?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
+        if let it = nextPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
+        if let it = hdPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
     }
 
     private func pushRailProgress() {

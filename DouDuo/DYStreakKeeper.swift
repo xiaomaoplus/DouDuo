@@ -1,405 +1,165 @@
 import Foundation
 import SwiftUI
 import UIKit
-import WebKit
 
 /// 一个「每天要续火花」的会话。只存会话 id（imapi 里的原值，不带 `conversation:` 前缀）和当时的名字，
-/// 名字只用于设置页显示與网页列表精确兜底，发送优先按会话 id 定位 DOM 行。
+/// 名字只用于设置页显示，改了名也不影响发送——发送永远按 id 找会话。
 struct DYStreakTarget: Codable, Identifiable, Equatable {
     let id: String
     var name: String
 }
 
-/// 每日自动续火花（V4 防踢重构版）。
+/// 每日自动续火花（v16）。
 ///
-/// 核心防风控设计（对齐桌面稳跑脚本）：
-/// 1. 复用后台单张常驻正常尺寸 `/chat` 网页（`DYChatWebSession`），绝不新建第二张 `1×1` 透明隐藏网页；用户在看消息页时自动礼让。
-/// 2. 发送全程 0 次 `imapi` 请求：滚动点击真实会话行、DOM 气泡判今日已聊、聚焦自然输入发送、观察网页气泡确认送达。
-/// 3. 默认仅 22:00 后在前台运行（白天聊过的自然跳过），新登录 30 分钟冷静期保护，每实际发出 1 条随机间隔 20~55 秒，支持 `/` 分隔多句随机文案。
-/// 4. 彻底废除 30s/2m/10m 失败自动重试定时器；单会话异常记当日跳过不死磕；遇未登录/会话作废立即全局硬熔断，绝不连环踢新号。
+/// 规则只有一条：对设置页里选中的那一个单聊，每天发一条，且必须是「服务端有这条 + 对方看得到」才算成功。
+///
+/// 与 2.2.0 的差别，都是为了「真能发出去」：
+/// - 幂等键 = 账号 uid + 会话 id + 本地日期，**只在确认送达后落盘**；2.2.0 是内存里的 `lastRunDay`，
+///   而且在真正发送**之前**就置位，第一次尝试撞上「网页票据还没就绪」就当天再也不试。
+/// - 失败按 30s / 2min / 10min 退避重试，只有把「今天已经聊过（对方可见）」或「已送达」当成功。
+/// - 冷启动也补做：SwiftUI 的 scenePhase 初值就是 .active 时不会触发 onChange，
+///   只挂 onChange 等于没有启动补发（2.2.0 真机现象）。
+/// - 对方 uid 解析不出来时不再「兜底放过」报成功，而是判未送达、等下一轮。
+/// - 目标只选一个会话，界面只留「开关 / 选会话 / 立即续一次」。
+///
+/// 发送走 `DYChatWebSender`（后台私信网页的官方输入框代发；imapi 直发会被风控 KICK 并作废登录），再用 `deliveryState` 以
+/// `s:visible` 名单核对对方可见。日志统一带 `reason=`，方便真机导出诊断后直接筛。
 @MainActor
 final class DYStreakKeeper: ObservableObject {
     static let shared = DYStreakKeeper()
 
     private enum Keys {
         static let enabled = "douduo_streak_auto_v2"
-        static let after22Only = "douduo_streak_after22_v1"
         static let text = "douduo_streak_text_v2"
         static let targets = "douduo_streak_targets_v2"
         static let target = "douduo_streak_target_v2"
         static let done = "douduo_streak_done_v2"
-        static let skipped = "douduo_streak_skipped_v1"
-        static let loginAt = "douduo_streak_login_at_v1"
-        static let lastScope = "douduo_streak_last_scope_v1"
+        // 2.2.0 的键：只读一次做迁移，之后不再写
         static let legacyTargets = "douduo_streak_targets_v1"
         static let legacyText = "douduo_streak_text_v1"
     }
 
-    static let defaultText = "Halo～ / 打个卡 / 晚安～"
-    /// 新登录 / 刚切号后的静默保护期（秒），防止刚登几十秒发自动化私信触发抖音新会话风控秒踢
-    static let freshLoginCooldown: TimeInterval = 30 * 60
-    /// 实际发出一条后，距离下一位的随机等待区间（秒）
-    static let interSendDelayRange: ClosedRange<Int> = 20...55
+    static let defaultText = "打个卡"
+    /// 失败退避：30s / 2min / 10min。三步走完当天不再自动重试，回前台/重启仍会补一次。
+    static let retryBackoff: [TimeInterval] = [30, 120, 600]
 
     @Published private(set) var enabled: Bool
-    @Published private(set) var after22Only: Bool
     @Published var text: String { didSet { defaults.set(text, forKey: Keys.text) } }
+    /// 多选：设置页里选中的会话（可多个），逐个 tick 发送
     @Published private(set) var targets: [DYStreakTarget] = []
+    /// 设置页里可选的会话（读接口现拉，缓存只用来兜名字）
     @Published private(set) var choices: [DYStreakTarget] = []
     @Published private(set) var running = false
+    /// 最近一次执行的结果，给设置页看（不落盘）
     @Published private(set) var lastResult: String?
 
-    @Published private(set) var badges: [String: DYConversationStreak] = [:]
-    @Published private(set) var checkedToday: [String: String] = [:]
-    @Published private(set) var selectionNote = ""
-
     private let defaults = UserDefaults.standard
+    /// 零点定时器。App 进后台就取消，回前台按「下一次设定时刻」重排。
     private var scheduled: Task<Void, Never>?
-    private var activeRunTask: Task<Void, Never>?
-    private var owner: UInt64 = 0
-    /// 当前触发了硬熔断的账号 scope；换新登录 scope 前不再自动运行
-    private var circuitBrokenScope: String?
+    /// 失败退避的定时器；成功或换天即取消。
+    private var retryTask: Task<Void, Never>?
+    private var retryAt: Date?
+    private var failures = 0
+    private var day = ""
+    /// 冷启动只补做一次，避免每个视图重建都触发
     private var bootstrapped = false
 
     private init() {
         enabled = defaults.object(forKey: Keys.enabled) as? Bool ?? false
-        after22Only = defaults.object(forKey: Keys.after22Only) as? Bool ?? true
         text = defaults.string(forKey: Keys.text)
             ?? defaults.string(forKey: Keys.legacyText)
             ?? Self.defaultText
+        if let data = defaults.data(forKey: Keys.targets),
+           let stored = try? JSONDecoder().decode([DYStreakTarget].self, from: data) {
+            targets = stored
+        } else {
+            targets = []
+        }
+        // 2.2.0 是单目标，迁移到多选数组，保证开关状态与目标不断档
+        if targets.isEmpty, let data = defaults.data(forKey: Keys.target),
+           let single = try? JSONDecoder().decode(DYStreakTarget.self, from: data) {
+            targets = [single]
+            if let encoded = try? JSONEncoder().encode(targets) { defaults.set(encoded, forKey: Keys.targets) }
+        }
     }
 
     func setEnabled(_ value: Bool) {
         enabled = value
         defaults.set(value, forKey: Keys.enabled)
-        if value {
-            circuitBrokenScope = nil
-            scheduleNextRun()
-        } else {
-            abortActiveRun()
-            cancelNextRun()
-        }
+        if value { scheduleNextRun() } else { cancelNextRun() }
     }
 
-    func setAfter22Only(_ value: Bool) {
-        after22Only = value
-        defaults.set(value, forKey: Keys.after22Only)
-        if enabled { scheduleNextRun() }
-    }
-
-    /// 优先取原生 IM 已确认的 selfUID，未拉过原生列表时回退 DYAccountStore 记录的当前账号 UID（无需额外打 imapi）
-    var resolvedSelfUID: UInt64 {
-        let native = DYNativeIM.shared.selfUID
-        if native > 0 { return native }
-        if let idStr = DYAccountStore.shared.currentID, let parsed = UInt64(idStr), parsed > 0 {
-            return parsed
-        }
-        return 0
-    }
-
-    /// 登录成功或切换账号时调用：刷新 30 分钟新会话保护期并解除旧熔断
-    func noteFreshLogin() {
-        let now = Date().timeIntervalSince1970
-        defaults.set(now, forKey: Keys.loginAt)
-        let scope = DYMessageCache.shared.accountScope
-        if !scope.isEmpty { defaults.set(scope, forKey: Keys.lastScope) }
-        circuitBrokenScope = nil
-        abortActiveRun()
-        DYLiveModel.log("DDSTREAK reason=fresh-login cooldown=\(Int(Self.freshLoginCooldown))s")
-    }
-
-    /// 检测到登录丢失或被服务端作废时立即硬熔断：打断正在排队的发送，绝不重试踢新号
-    func abortForSessionLoss(reason: String) {
-        let scope = DYMessageCache.shared.accountScope
-        circuitBrokenScope = scope.isEmpty ? "lost" : scope
-        abortActiveRun()
-        lastResult = "检测到登录状态失效，已自动暂停本轮续火花"
-        DYLiveModel.log("DDSTREAK reason=circuit-break why=\(reason)")
-    }
-
-    private func abortActiveRun() {
-        activeRunTask?.cancel()
-        activeRunTask = nil
-        running = false
-    }
-
-    private func observeScopeForCooldown() {
-        let scope = DYMessageCache.shared.accountScope
-        guard !scope.isEmpty else { return }
-        let prev = defaults.string(forKey: Keys.lastScope) ?? ""
-        if prev != scope {
-            defaults.set(scope, forKey: Keys.lastScope)
-            // 首次记录老登录不强行卡 30 分钟；只有明确换过 scope（之前存过另一个非空 scope）才记新会话冷却
-            if !prev.isEmpty {
-                defaults.set(Date().timeIntervalSince1970, forKey: Keys.loginAt)
-                circuitBrokenScope = nil
-                DYLiveModel.log("DDSTREAK reason=scope-changed cooldown-armed")
-            }
-        }
-    }
-
-    private func remainingCooldownSeconds() -> Int {
-        let ts = defaults.double(forKey: Keys.loginAt)
-        guard ts > 0 else { return 0 }
-        let elapsed = Date().timeIntervalSince1970 - ts
-        let left = Self.freshLoginCooldown - elapsed
-        return left > 0 ? Int(ceil(left)) : 0
-    }
-
-    // MARK: - 账号与目标名单管理
-
-    private var targetsKey: String { Keys.targets + "." + String(owner) }
-
-    func syncOwner() {
-        observeScopeForCooldown()
-        let uid = resolvedSelfUID
-        guard uid != owner else { return }
-        owner = uid
-        choices = []; badges = [:]; checkedToday = [:]; selectionNote = ""
-        abortActiveRun()
-        lastResult = nil
-        if let data = defaults.data(forKey: targetsKey),
-           let stored = try? JSONDecoder().decode([DYStreakTarget].self, from: data) {
-            targets = stored
-        } else {
-            targets = []
-            guard uid > 0 else { return }
-            let decoder = JSONDecoder()
-            var old = defaults.data(forKey: Keys.targets).flatMap { try? decoder.decode([DYStreakTarget].self, from: $0) } ?? []
-            if defaults.data(forKey: Keys.targets) == nil, let data = defaults.data(forKey: Keys.target),
-               let single = try? decoder.decode(DYStreakTarget.self, from: data) { old = [single] }
-            targets = old.filter {
-                let parts = $0.id.split(separator: ":")
-                return parts.count == 4 && parts[1] == "1" && (UInt64(parts[2]) == uid || UInt64(parts[3]) == uid)
-            }
-            if let encoded = try? JSONEncoder().encode(targets) { defaults.set(encoded, forKey: targetsKey) }
-        }
-    }
-
-    /// 只读扫描后台私信网页 DOM 中的火花容器，补齐原生私信模式下缓存里缺失的火花数据（0 次网络请求）
-    private func syncWebStreaks() async -> [String: DYConversationStreak] {
-        let cache = DYMessageCache.shared
-        var merged: [String: DYConversationStreak] = [:]
-        for row in cache.snapshot.conversations {
-            if let s = row.streak { merged[Self.rawID(row.id)] = s }
-        }
-        guard let web = cache.chatModel.web else { return merged }
-        let js = #"""
-        (() => {
-          const inStranger = e => !!e.closest('[class*="StrangerConversationList"]');
-          const convOf = e => {
-            const k = Object.keys(e).find(k => k.startsWith('__reactFiber'));
-            let f = k ? e[k] : null;
-            for (let i = 0; f && i < 6; i++, f = f.return) if (f.memoizedProps?.conversation) return f.memoizedProps.conversation;
-            return null;
-          };
-          const out = {};
-          for (const e of document.querySelectorAll('[data-e2e="conversation-item"]')) {
-            if (inStranger(e)) continue;
-            const c = convOf(e);
-            const id = typeof c?.id === 'string' && c.id ? c.id : '';
-            if (!id) continue;
-            const flame = e.querySelector('[class*="commonStreakstreakContainer"]');
-            if (!flame) continue;
-            const img = flame.querySelector('img');
-            out[id] = {
-              text: (flame.textContent || '').trim(),
-              icon: img?.src || null,
-              statusLabel: [flame.title, flame.getAttribute('aria-label'), img?.alt, img?.title].filter(Boolean).join(' ')
-            };
-          }
-          return JSON.stringify(out);
-        })()
-        """#
-        if let raw = try? await web.evaluateJavaScript(js) as? String,
-           let data = raw.data(using: .utf8),
-           let scraped = try? JSONDecoder().decode([String: DYConversationStreak].self, from: data),
-           !scraped.isEmpty {
-            var dirty = false
-            for (id, streak) in scraped {
-                merged[id] = streak
-                let fullID = "conversation:" + id
-                if let idx = cache.snapshot.conversations.firstIndex(where: { $0.id == fullID }),
-                   cache.snapshot.conversations[idx].streak != streak {
-                    cache.snapshot.conversations[idx].streak = streak
-                    dirty = true
-                }
-            }
-            if dirty { cache.save() }
-        }
-        return merged
-    }
-
-    func selectMatching(today: Bool) async {
-        syncOwner()
-        let cache = DYMessageCache.shared
-        let generation = cache.scopeGeneration
-        let uid = owner
-        guard uid > 0, uid == resolvedSelfUID else { selectionNote = "请登录后刷新会话"; return }
-        let dayStart = Calendar.current.startOfDay(for: Date())
-        func current() -> Bool {
-            !Task.isCancelled && owner == uid && resolvedSelfUID == uid &&
-            cache.scopeGeneration == generation && Calendar.current.isDateInToday(dayStart)
-        }
-        selectionNote = "正在核对火花…"
-        let syncedStreaks = await syncWebStreaks()
-        guard current() else { return }
-        if !syncedStreaks.isEmpty {
-            for (k, v) in syncedStreaks { badges[k] = v }
-        }
-        guard !syncedStreaks.isEmpty else {
-            selectionNote = "还没读到消息页的火花图标，请先打开一次消息页后再试"
-            return
-        }
-        let list = try? await DYNativeIM.shared.loadConversations(maxPages: 3)
-        guard current() else { return }
-        let live = Dictionary((list ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let cached = Dictionary(cache.snapshot.conversations.map { (Self.rawID($0.id), $0) }, uniquingKeysWith: { a, _ in a })
-        var result: [DYStreakTarget] = []
-        checkedToday = [:]
-        for choice in choices {
-            guard current() else { return }
-            let id = choice.id
-            let streak = syncedStreaks[id] ?? cached[id]?.streak
-            guard streak?.explicitlyActive == true else { continue }
-            let row = cached[id]
-            if let row {
-                guard !row.stranger, !cache.isUnfollowed(row), cache.hiddenConversations[row.id] == nil else { continue }
-            }
-            if let c = live[id] {
-                guard c.type == 1, c.mode == 0, !c.hiddenInMainList else { continue }
-                if today {
-                    if hasSucceeded(id) { checkedToday[id] = "今日已续"; continue }
-                    selectionNote = "正在核对今日消息：\(choice.name)"
-                    let messages = try? await DYNativeIM.shared.recentMessages(c, limit: 30)
-                    guard current() else { return }
-                    // 拉长间隔至 650ms，避免连续高频打 cmd=301 触发 IM 风控
-                    try? await Task.sleep(for: .milliseconds(650))
-                    guard let messages, !messages.isEmpty else { checkedToday[id] = "待核实"; continue }
-                    let start = dayStart.timeIntervalSince1970 * 1000
-                    if messages.contains(where: { $0.sender == uid && !$0.isSystem && Double($0.createdMS) >= start }) {
-                        checkedToday[id] = "今日已发"; continue
-                    }
-                    guard messages.contains(where: { $0.createdMS > 0 && Double($0.createdMS) < start }) else {
-                        checkedToday[id] = "待核实"; continue
-                    }
-                    checkedToday[id] = "今日待续"
-                }
-            } else {
-                guard !today, row?.kind == 1 else { continue }
-            }
-            result.append(choice)
-        }
-        guard current() else { return }
-        guard !result.isEmpty else {
-            selectionNote = today ? "没有需要今日续火花的匹配好友，原名单未改动" : "当前未匹配到带有效火花的好友单聊，原名单未改动"
-            return
-        }
-        targets = result
-        persistSelection()
-        selectionNote = "已基于消息页火花勾选 \(result.count) 人（如有熄灭或漏选可手动微调）"
-    }
-
-    func clearSelection() {
-        targets = []; selectionNote = ""
-        persistSelection()
-    }
+    // MARK: - 选中的会话（只一个）
 
     func isSelected(_ conversationID: String) -> Bool {
         targets.contains { $0.id == conversationID }
     }
 
+    /// 点同一个＝取消，点别的＝加入。多选：对选中的多个会话都自动续火花。
     func select(_ choice: DYStreakTarget) {
-        guard owner != 0, owner == resolvedSelfUID else { syncOwner(); return }
-        selectionNote = ""
         if let idx = targets.firstIndex(where: { $0.id == choice.id }) {
             targets.remove(at: idx)
         } else {
             targets.append(choice)
         }
-        persistSelection()
-    }
-
-    private func persistSelection() {
-        guard owner > 0, owner == resolvedSelfUID else { return }
-        if let data = try? JSONEncoder().encode(targets) { defaults.set(data, forKey: targetsKey) }
+        if let data = try? JSONEncoder().encode(targets) {
+            defaults.set(data, forKey: Keys.targets)
+        } else {
+            defaults.removeObject(forKey: Keys.targets)
+        }
         scheduleNextRun()
     }
 
+    /// 会话候选：优先现拉私信列表（不依赖「信息页打开过」），失败再退本地缓存。
     func loadChoices() async {
-        syncOwner()
-        let generation = DYMessageCache.shared.scopeGeneration
-        var freshBadges: [String: DYConversationStreak] = [:]
         var cached: [DYStreakTarget] = []
         var names: [String: String] = [:]
         for row in DYMessageCache.shared.snapshot.conversations where row.kind == 1 || row.kind == 2 {
             let id = Self.rawID(row.id)
-            freshBadges[id] = row.streak
             names[id] = row.name
             cached.append(DYStreakTarget(id: id, name: row.name))
         }
-        if !cached.isEmpty {
-            // 优先直接用本地已同步好的会话缓存展示，减少不必要的 imapi 翻页；缓存为空时才走一次只读拉取
-            choices = cached
-            DYLiveModel.log("DDSTREAK reason=choices-from-cache cached=\(cached.count)")
-        } else {
-            do {
-                let list = try await DYNativeIM.shared.loadConversations(maxPages: 3)
-                guard generation == DYMessageCache.shared.scopeGeneration else { return }
-                syncOwner()
-                var seen = Set<String>()
-                let live = list.filter { ($0.type == 1 || $0.type == 2) && seen.insert($0.id).inserted }.map { c in
-                    DYStreakTarget(id: c.id, name: c.name.isEmpty ? (names[c.id] ?? "会话 \(c.id.suffix(6))") : c.name)
-                }
-                choices = live
-                DYLiveModel.log("DDSTREAK reason=choices live=\(live.count)")
-            } catch {
-                guard generation == DYMessageCache.shared.scopeGeneration else { return }
-                choices = cached
-                DYLiveModel.log("DDSTREAK reason=fail stage=choices err=\(error.localizedDescription)")
+        do {
+            let list = try await DYNativeIM.shared.loadConversations(maxPages: 3)
+            var seen = Set<String>()
+            let live = list.filter { ($0.type == 1 || $0.type == 2) && seen.insert($0.id).inserted }.map { c in
+                DYStreakTarget(id: c.id, name: c.name.isEmpty ? (names[c.id] ?? "会话 \(c.id.suffix(6))") : c.name)
             }
+            choices = live.isEmpty ? cached : live
+            DYLiveModel.log("DDSTREAK reason=choices live=\(live.count) cached=\(cached.count)")
+        } catch {
+            choices = cached
+            DYLiveModel.log("DDSTREAK reason=fail stage=choices cached=\(cached.count) err=\(error.localizedDescription)")
         }
-        let scraped = await syncWebStreaks()
-        for (k, v) in scraped { freshBadges[k] = v }
-        badges = freshBadges
+        // 名字刷新回来以后，把已选目标的古字也跟一遍
         for i in targets.indices {
             if let hit = choices.first(where: { $0.id == targets[i].id }), hit.name != targets[i].name {
                 targets[i] = hit
             }
         }
-        if owner > 0, owner == resolvedSelfUID, let data = try? JSONEncoder().encode(targets) {
-            defaults.set(data, forKey: targetsKey)
-        }
+        if let data = try? JSONEncoder().encode(targets) { defaults.set(data, forKey: Keys.targets) }
     }
 
+    /// 缓存里的行 id 带 `conversation:` 前缀，imapi 的会话 id 不带
     static func rawID(_ id: String) -> String {
         id.hasPrefix("conversation:") ? String(id.dropFirst("conversation:".count)) : id
     }
 
-    // MARK: - 22:00 不定时调度与前台触发
+    // MARK: - 定时与补发
 
-    func isInAutoTimeWindow(_ date: Date = Date()) -> Bool {
-        guard after22Only else { return true }
-        let hour = Calendar.current.component(.hour, from: date)
-        return hour >= 22
-    }
-
-    /// 排下一次自动触发时刻：开启「仅 22:00 后」时排在 22:02~22:25 的随机时刻，避开整点机刷特征
+    /// 排下一次零点（00:00:03）。App 串后台时 Task 会被冻结，所以进后台取消、回前台重排。
     func scheduleNextRun() {
         guard enabled else { return }
         scheduled?.cancel()
         scheduled = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 let now = Date()
-                let cal = Calendar.current
-                let targetHour = self.after22Only ? 22 : 0
-                let randMinute = Int.random(in: 2...24)
-                let randSecond = Int.random(in: 5...55)
-                let comps = DateComponents(hour: targetHour, minute: randMinute, second: randSecond)
-                guard let next = cal.nextDate(after: now, matching: comps, matchingPolicy: .nextTime) else { return }
-                try? await Task.sleep(for: .seconds(max(5, next.timeIntervalSince(now))))
+                let when = DateComponents(hour: 0, minute: 0, second: 3)
+                guard let next = Calendar.current.nextDate(after: now, matching: when,
+                                                           matchingPolicy: .nextTime) else { return }
+                try? await Task.sleep(for: .seconds(max(1, next.timeIntervalSince(now))))
                 guard !Task.isCancelled else { return }
-                await self.tick(reason: "scheduled")
+                await self.tick(reason: "midnight")
             }
         }
     }
@@ -409,30 +169,31 @@ final class DYStreakKeeper: ObservableObject {
         scheduled = nil
     }
 
+    /// 冷启动补做。SwiftUI 的 scenePhase 一开始就是 .active 时不会走 onChange，
+    /// 2.2.0 只挂 onChange，于是「启动补发」永远不会执行。
     func bootstrap() async {
         guard !bootstrapped else { return }
         bootstrapped = true
         scheduleNextRun()
-        try? await Task.sleep(for: .seconds(6))
+        // 等隐藏网页把票据/as_bogus 环境挂起来；等不到就由退避重试兜
+        try? await Task.sleep(for: .seconds(2))
         await tick(reason: "launch")
     }
 
-    private func pickCandidateMessage() -> String? {
-        let separators = CharacterSet(charactersIn: "/｜|\n")
-        let candidates = text
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return candidates.randomElement()
-    }
-
+    /// 能发消息的凭证：原生票据（App 自己绑定密钥的账号）或有网页登录会话（sessionid）。
+    /// 网页登录没有原生票据，但 sendViaPage 会现取身份令牌，不该被挡在门外。
     private func hasSendCredential() async -> Bool {
         if DYNativeTicket.hasTicket { return true }
+        // 网页登录的 sessionid 在 WKWebView 的共享 cookie 里，不在 DYCookieJar（那是原生请求的 jar）。
+        // 以前查错地方，明明登录了也判「需要先登录」。
         return await DYLoginState.hasSession()
     }
 
+    /// 启动 / 回前台 / 零点 / 退避到点 都走这里。
+    /// 顺序：开关 → 有目标 → 前台 → 原生私信开 → 今天没成功过 → 不在退避中 → 真发。
     func tick(reason: String = "auto") async {
-        syncOwner()
+        // 三个静默 return 是 2.2.0 最难查的地方：开关关着/没选会话/不在前台时什么日志都不留，
+        // 真机上看起来就像「功能根本没跑」。这里各留一条 reason=，导日志就能直接分辨。
         guard enabled else {
             DYLiveModel.log("DDSTREAK reason=skip-off why=\(reason)")
             return
@@ -446,200 +207,167 @@ final class DYStreakKeeper: ObservableObject {
             DYLiveModel.log("DDSTREAK reason=skip-background why=\(reason)")
             return
         }
-        guard isInAutoTimeWindow() else {
-            DYLiveModel.log("DDSTREAK reason=skip-before-22h why=\(reason)")
+        // 发送能力检查：客户端本身发送信息的能力（原生私信 / 网页票据）
+        guard DYNative.enabled else {
+            lastResult = "需要打开原生私信"
+            DYLiveModel.log("DDSTREAK reason=skip-native-off why=\(reason)")
             return
         }
-        let scope = DYMessageCache.shared.accountScope
-        if let broken = circuitBrokenScope, (broken == "lost" || broken == scope) {
-            DYLiveModel.log("DDSTREAK reason=skip-circuit-broken why=\(reason)")
+        // 发送能力检查[2]：没有登录态（selfUID=0）时，回查不出「对方可见」，发了也确认不了。
+        guard DYNativeIM.shared.selfUID > 0 else {
+            lastResult = "需要先登录"
+            DYLiveModel.log("DDSTREAK reason=skip-uid-0 why=\(reason)")
             return
         }
-        if await DYSessionWatch.shared.currentIsRevoked() {
-            abortForSessionLoss(reason: "revoked-check")
-            return
-        }
-        let cooldown = remainingCooldownSeconds()
-        if cooldown > 0 {
-            let mins = max(1, (cooldown + 59) / 60)
-            lastResult = "新登录保护期（约剩 \(mins) 分钟），暂缓自动发送"
-            DYLiveModel.log("DDSTREAK reason=skip-cooldown left=\(cooldown)s why=\(reason)")
-            return
-        }
-        if DYChatWebSession.shared.messagesAreVisible {
-            DYLiveModel.log("DDSTREAK reason=skip-messages-open why=\(reason)")
-            return
-        }
-        guard resolvedSelfUID > 0, await hasSendCredential() else {
+        // 发送能力检查[3]：网页登录的账号没有「原生票据」，但私信本来就走
+        // sendViaPage（隐藏签名页现取 identity token，日志 DDNATIVEIM identity via=page）。
+        // 以前这里硬卡 DYNativeTicket.hasTicket，网页登录用户永远「网页票据未就绪」，一条也发不出去。
+        // 只要求有登录会话；票据由发送时现取，取不到再按失败退避。
+        guard await hasSendCredential() else {
             lastResult = "需要先登录"
             DYLiveModel.log("DDSTREAK reason=skip-no-session why=\(reason)")
             return
         }
-        await executeBatch(manual: false, reason: reason)
+        rollover()
+        // 多选：逐个会话发送，每个独立幂等
+        for t in targets {
+            if hasSucceeded(t.id) {
+                DYLiveModel.log("DDSTREAK reason=skip-done conv=\(t.id.suffix(6)) \(idKey(t.id))")
+                continue
+            }
+            if let at = retryAt, Date() < at {
+                DYLiveModel.log("DDSTREAK reason=skip-backoff conv=\(t.id.suffix(6)) wait=\(Int(at.timeIntervalSinceNow))")
+                continue
+            }
+            await attempt(t, reason: reason)
+        }
     }
 
-    /// 设置页「立即续一次」：不受 22:00 时间窗和 30 分钟冷却限制，但仍遵守今日幂等、单网页礼让与硬熔断
+    /// 设置页「立即续一次」。跳过零点时刻判断，但仍遵守「今天已确认送达就跳过」。
     func runNow() async {
-        syncOwner()
         guard !running else { return }
         guard !targets.isEmpty else { lastResult = "还没有选择会话"; return }
-        guard pickCandidateMessage() != nil else { lastResult = "先填要发的内容"; return }
-        if await DYSessionWatch.shared.currentIsRevoked() {
-            lastResult = "当前登录已失效，请先重新登录"
-            return
+        guard DYNative.enabled else { lastResult = "需要打开原生私信"; return }
+        guard DYNativeIM.shared.selfUID > 0 else { lastResult = "需要先登录"; return }
+        guard await hasSendCredential() else { lastResult = "需要先登录"; return }
+        rollover()
+        retryAt = nil
+        // 多选：逐个发送
+        for t in targets {
+            await attempt(t, reason: "manual")
         }
-        guard resolvedSelfUID > 0, await hasSendCredential() else {
-            lastResult = "需要先登录"
-            return
-        }
-        if DYChatWebSession.shared.messagesAreVisible {
-            lastResult = "请先退回首页（关闭消息页）再执行"
-            return
-        }
-        circuitBrokenScope = nil
-        await executeBatch(manual: true, reason: "manual")
     }
 
-    private func executeBatch(manual: Bool, reason: String) async {
-        guard !running else { return }
-        let uid = resolvedSelfUID
-        guard uid > 0, uid == owner else { return }
-        guard pickCandidateMessage() != nil else { lastResult = "先填要发的内容"; return }
-
-        let pendingTargets = targets.filter { !hasSucceeded($0.id) && (manual || !hasSkippedToday($0.id)) }
-        guard !pendingTargets.isEmpty else {
-            let doneCount = targets.filter { hasSucceeded($0.id) }.count
-            if doneCount == targets.count {
-                lastResult = "今日全部 \(doneCount) 个会话均已续完"
-            }
-            return
-        }
+    private func attempt(_ t: DYStreakTarget, reason: String) async {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { lastResult = "先填要发的内容"; return }
 
         running = true
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.running = false
-                self.activeRunTask = nil
-            }
-            let todayStartMS = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000
-            var sentThisRun = 0
-            var alreadyCount = 0
+        defer { running = false }
+        let conv = t.id.suffix(6)
+        DYLiveModel.log("DDSTREAK reason=begin conv=\(conv) why=\(reason) len=\(body.count)")
 
-            for (idx, t) in pendingTargets.enumerated() {
-                guard !Task.isCancelled,
-                      self.owner == uid,
-                      self.resolvedSelfUID == uid,
-                      self.isSelected(t.id),
-                      (manual || self.enabled) else { break }
-                if !manual && !self.isInAutoTimeWindow() { break }
-                if UIApplication.shared.applicationState != .active {
-                    DYLiveModel.log("DDSTREAK reason=pause-background")
-                    break
-                }
-                if DYChatWebSession.shared.messagesAreVisible {
-                    self.lastResult = "你打开了消息页，已礼让暂停（已发 \(sentThisRun) 人）"
-                    DYLiveModel.log("DDSTREAK reason=pause-messages-visible")
-                    break
-                }
-                if await DYSessionWatch.shared.currentIsRevoked() {
-                    self.abortForSessionLoss(reason: "revoked-mid-batch")
-                    break
-                }
-                if self.hasSucceeded(t.id) { continue }
-
-                guard let chosenText = self.pickCandidateMessage() else { break }
-                let conv = t.id.suffix(6)
-                self.lastResult = "正在核对并处理：\(t.name)（\(idx + 1)/\(pendingTargets.count)）"
-                DYLiveModel.log("DDSTREAK reason=begin conv=\(conv) why=\(reason) len=\(chosenText.count)")
-
-                let res = await DYChatWebSender.sendNaturalRenewal(
-                    text: chosenText,
-                    conversationID: t.id,
-                    targetName: t.name,
-                    selfUID: uid,
-                    todayStartMS: todayStartMS
-                )
-                guard !Task.isCancelled, self.owner == uid, self.resolvedSelfUID == uid else { break }
-
-                var waitSeconds = 0
-                var shouldAbort = false
-
-                switch res {
-                case .alreadyChattedToday:
-                    self.markSucceeded(t.id)
-                    alreadyCount += 1
-                    DYLiveModel.log("DDSTREAK reason=skip-already-chatted conv=\(conv) via=dom \(self.idKey(t.id))")
-                    waitSeconds = 1
-
-                case .delivered:
-                    self.markSucceeded(t.id)
-                    sentThisRun += 1
-                    let doneTotal = self.targets.filter { self.hasSucceeded($0.id) }.count
-                    self.lastResult = "已送达：\(t.name)（今日已完成 \(doneTotal)/\(self.targets.count)）"
-                    DYLiveModel.log("DDSTREAK reason=delivered conv=\(conv) via=natural-web \(self.idKey(t.id))")
-                    if idx + 1 < pendingTargets.count {
-                        waitSeconds = Int.random(in: Self.interSendDelayRange)
-                    }
-
-                case .yielded(let why):
-                    self.lastResult = "后台私信页暂忙，稍后继续（\(why)）"
-                    DYLiveModel.log("DDSTREAK reason=yield conv=\(conv) why=\(why)")
-                    shouldAbort = true
-
-                case .skippedConversation(let why):
-                    self.markSkippedToday(t.id)
-                    self.lastResult = "已跳过「\(t.name)」（列表未定位到会话），继续下一位"
-                    DYLiveModel.log("DDSTREAK reason=skip-conv conv=\(conv) why=\(why)")
-                    waitSeconds = 2
-
-                case .unconfirmed(let why):
-                    // 宁可当天跳过绝不补发，防止重复发两条或死磕触发风控
-                    self.markSkippedToday(t.id)
-                    self.lastResult = "「\(t.name)」发送回执未确认，今日不再重发该会话"
-                    DYLiveModel.log("DDSTREAK reason=unconfirmed-skip conv=\(conv) why=\(why)")
-                    if idx + 1 < pendingTargets.count {
-                        waitSeconds = Int.random(in: Self.interSendDelayRange)
-                    }
-
-                case .sessionInvalid(let why):
-                    self.abortForSessionLoss(reason: "web-\(why)")
-                    shouldAbort = true
-                }
-
-                if shouldAbort { break }
-
-                if waitSeconds > 0 && idx + 1 < pendingTargets.count {
-                    for left in stride(from: waitSeconds, through: 1, by: -1) {
-                        if Task.isCancelled || UIApplication.shared.applicationState != .active || DYChatWebSession.shared.messagesAreVisible {
-                            break
-                        }
-                        if waitSeconds >= 10 {
-                            let doneTotal = self.targets.filter { self.hasSucceeded($0.id) }.count
-                            self.lastResult = "今日已完成 \(doneTotal)/\(self.targets.count)，随机等待 \(left) 秒后处理下一位…"
-                        }
-                        try? await Task.sleep(for: .seconds(1))
-                    }
-                }
-            }
-
-            if !Task.isCancelled && self.circuitBrokenScope == nil {
-                let doneTotal = self.targets.filter { self.hasSucceeded($0.id) }.count
-                if doneTotal == self.targets.count {
-                    self.lastResult = "今日全部 \(doneTotal) 个会话已完成（本轮发送 \(sentThisRun)，原本已聊 \(alreadyCount)）"
-                } else if sentThisRun > 0 || alreadyCount > 0 {
-                    self.lastResult = "本轮已发 \(sentThisRun) 人、已聊跳过 \(alreadyCount) 人（总进度 \(doneTotal)/\(self.targets.count)）"
-                }
-            }
+        let list: [DYIMConversation]
+        do {
+            list = try await DYNativeIM.shared.loadConversations(maxPages: 4)
+        } catch {
+            backoff(t, why: "list \(error.localizedDescription)")
+            return
         }
-        activeRunTask = task
-        await task.value
+        let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        guard let c = byID[t.id], c.type == 1 || c.type == 2 else {
+            // 会话列表里没有（被删/被折叠到后面的页）：不是成功，等下一轮
+            backoff(t, why: "not-in-list")
+            return
+        }
+        // 陌生人「待回复」会话：对方回复或关注前只允许一条，再发会落进消息请求箱，主列表收不到。
+        if c.type == 1, c.mode != 0, c.onlySystem {
+            DYLiveModel.log("DDSTREAK reason=skip-pending-stranger conv=\(conv) mode=\(c.mode)")
+            lastResult = "对方还没回过消息，今天先不发（避免落进消息请求箱）"
+            retryAt = Calendar.current.startOfDay(for: Date()).addingTimeInterval(24 * 3600)
+            return
+        }
+
+        let me = DYNativeIM.shared.selfUID
+        guard me > 0 else {
+            backoff(t, why: "self-uid-0")
+            return
+        }
+        // 群聊没有「对方 uid」，送达按「服务端 status=0」算；单聊必须解析出对方，否则无从判定可见。
+        let peer = c.type == 2 ? 0 : (c.peerUID > 0 ? c.peerUID : DYNativeIM.shared.peer(of: c.id))
+        if c.type == 1, peer == 0 {
+            backoff(t, why: "peer-unknown")
+            return
+        }
+
+        let recent: [DYIMMessage]
+        do {
+            recent = try await DYNativeIM.shared.recentMessages(c, limit: 30)
+        } catch {
+            backoff(t, why: "recent \(error.localizedDescription)")
+            return
+        }
+        let todayStart = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000
+        let mineToday = recent.filter { $0.sender == me && Double($0.createdMS) >= todayStart && !$0.isSystem }
+        // 今天我方发过、而且**对方看得到** → 这条会话今天已经续上了。
+        // status=1 / s:visible 只列自己 的幽灵消息不算，必须继续补发。
+        if mineToday.contains(where: { $0.status == 0 && $0.visible(to: peer) }) {
+            markSucceeded(t.id)
+            failures = 0
+            retryAt = nil
+            lastResult = "今天已经发过，对方可见（不重复发）"
+            DYLiveModel.log("DDSTREAK reason=skip-already-chatted conv=\(conv) visible=peer n=\(mineToday.count) \(idKey(t.id))")
+            return
+        }
+        if !mineToday.isEmpty {
+            DYLiveModel.log("DDSTREAK reason=phantom conv=\(conv) n=\(mineToday.count) status=\(mineToday.map { String($0.status) }.joined(separator: ","))")
+        }
+
+        let baseline = DYIMMessageBaseline(serverIDs: Set(recent.map(\.serverID)),
+                                           clientIDs: Set(recent.map(\.clientID).filter { !$0.isEmpty }))
+        // 发送交给后台私信网页的官方输入框（imapi 直发会被风控 KICK 并作废登录）；
+        // 只发一次，结果用只读接口回查；没确认就按失败退避，绝不在同一轮补发（免得发两条）
+        let sentAt = UInt64(Date().timeIntervalSince1970 * 1000)
+        // 回查放进 send 里、在后台网页还活着时做：网页一拆，正在路上的发送请求就被掐掉了
+        var state: DYIMDelivery = .missing
+        let (outcome, _) = await DYChatWebSender.send(body, conversationID: c.id) {
+            state = await DYNativeIM.shared.deliveryState(c, clientID: "", text: body,
+                                                          since: sentAt, baseline: baseline, attempts: 12)
+            return state == .delivered
+        }
+        switch outcome {
+        case .notSent(let why):
+            backoff(t, why: "web \(why)")
+            return
+        case .unconfirmed(let why):
+            DYLiveModel.log("DDSTREAK reason=web-unconfirmed conv=\(conv) why=\(why)")
+        case .submitted:
+            DYLiveModel.log("DDSTREAK reason=submitted conv=\(conv) via=web")
+        }
+
+        if state == .delivered {
+            markSucceeded(t.id)
+            failures = 0
+            retryAt = nil
+            lastResult = "已送达（对方可见）"
+            DYLiveModel.log("DDSTREAK reason=delivered conv=\(conv) via=web \(idKey(t.id))")
+        } else if case .unconfirmed = outcome, state == .missing {
+            // 点了发送但查不到：可能还在路上。今天不再自动补发，免得重复
+            lastResult = "发送结果未确认（今天不再自动重发，请到聊天里看一下）"
+            retryAt = Calendar.current.startOfDay(for: Date()).addingTimeInterval(24 * 3600)
+            DYLiveModel.log("DDSTREAK reason=unconfirmed-stop conv=\(conv)")
+        } else {
+            let why = state.rawValue
+            lastResult = state == .held ? "对方暂时看不到这条（审核/仅自己可见）" : "发送结果未确认"
+            backoff(t, why: why)
+        }
     }
 
-    // MARK: - 幂等与当日跳过记录（不重试）
+    // MARK: - 幂等与退避
 
+    /// 幂等键：账号 uid + 会话 id + 本地日期。只有确认送达（或确认对方已可见）才写。
     private func idKey(_ conversationID: String) -> String {
-        "uid:\(resolvedSelfUID)|\(conversationID)|\(dayString())"
+        "uid:\(DYNativeIM.shared.selfUID)|\(conversationID)|\(dayString())"
     }
 
     private func dayString(_ date: Date = Date()) -> String {
@@ -654,39 +382,56 @@ final class DYStreakKeeper: ObservableObject {
         defaults.dictionary(forKey: Keys.done) ?? [:]
     }
 
-    private func skippedMap() -> [String: Any] {
-        defaults.dictionary(forKey: Keys.skipped) ?? [:]
-    }
-
     private func hasSucceeded(_ conversationID: String) -> Bool {
-        guard resolvedSelfUID > 0 else { return false }
-        return doneMap()[idKey(conversationID)] != nil
-    }
-
-    private func hasSkippedToday(_ conversationID: String) -> Bool {
-        guard resolvedSelfUID > 0 else { return false }
-        return skippedMap()[idKey(conversationID)] != nil
+        doneMap()[idKey(conversationID)] != nil
     }
 
     private func markSucceeded(_ conversationID: String) {
-        guard resolvedSelfUID > 0 else { return }
-        saveDayStampedKey(idKey(conversationID), storageKey: Keys.done, keepDays: 8)
-    }
-
-    private func markSkippedToday(_ conversationID: String) {
-        guard resolvedSelfUID > 0 else { return }
-        saveDayStampedKey(idKey(conversationID), storageKey: Keys.skipped, keepDays: 2)
-    }
-
-    private func saveDayStampedKey(_ key: String, storageKey: String, keepDays: Int) {
-        var map = defaults.dictionary(forKey: storageKey) ?? [:]
-        map[key] = Date().timeIntervalSince1970
-        let cutoff = dayString(Date().addingTimeInterval(-Double(keepDays) * 24 * 3600))
+        var map = doneMap()
+        map[idKey(conversationID)] = Date().timeIntervalSince1970
+        // 只保留最近 8 天，别让默认字典无限长
+        let cutoff = dayString(Date().addingTimeInterval(-8 * 24 * 3600))
         var kept: [String: Any] = [:]
-        for (k, v) in map {
-            let parts = k.split(separator: "|")
-            if parts.count < 3 || String(parts[2]) >= cutoff { kept[k] = v }
+        for (key, value) in map {
+            let parts = key.split(separator: "|")
+            if parts.count < 3 || String(parts[2]) >= cutoff { kept[key] = value }
         }
-        defaults.set(kept, forKey: storageKey)
+        defaults.set(kept, forKey: Keys.done)
+    }
+
+    /// 换天：失败计数/退避清零
+    private func rollover() {
+        let now = dayString()
+        if now != day {
+            day = now
+            failures = 0
+            retryAt = nil
+            retryTask?.cancel()
+            retryTask = nil
+        }
+    }
+
+    private func backoff(_ t: DYStreakTarget, why: String) {
+        failures += 1
+        let conv = t.id.suffix(6)
+        guard failures <= Self.retryBackoff.count else {
+            lastResult = "没发出去：今天不再自动重试（\(why)）"
+            retryAt = Calendar.current.startOfDay(for: Date()).addingTimeInterval(24 * 3600)
+            retryTask?.cancel()
+            retryTask = nil
+            DYLiveModel.log("DDSTREAK reason=fail conv=\(conv) stop=1 why=\(why) attempts=\(failures)")
+            return
+        }
+        let delay = Self.retryBackoff[failures - 1]
+        retryAt = Date().addingTimeInterval(delay)
+        lastResult = "未确认送达，\(Int(delay)) 秒后重试（\(why)）"
+        DYLiveModel.log("DDSTREAK reason=fail conv=\(conv) why=\(why) attempt=\(failures) next=\(Int(delay))s")
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            self.retryAt = nil
+            await self.tick(reason: "retry-\(self.failures)")
+        }
     }
 }

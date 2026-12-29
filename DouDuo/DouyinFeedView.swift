@@ -2438,8 +2438,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert {
             Task { @MainActor in
-                DYStreakKeeper.shared.abortForSessionLoss(reason: "relogin-alert")
-                await DYAccountStore.shared.signOut(forget: false)
+                await DYAccountStore.shared.prepareRelogin(bridge)
                 showAppLogin = true
             }
         })
@@ -3957,8 +3956,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert {
             Task { @MainActor in
-                DYStreakKeeper.shared.abortForSessionLoss(reason: "relogin-alert")
-                await DYAccountStore.shared.signOut(forget: false)
+                await DYAccountStore.shared.prepareRelogin(bridge)
                 showAppLogin = true
             }
         })

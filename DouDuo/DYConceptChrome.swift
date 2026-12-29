@@ -218,8 +218,13 @@ struct DYConceptNavCapsule: View {
                 out.append(Entry(id: "follow", title: "关注", icon: channel == .follow ? "person.2.fill" : "person.2",
                                  selected: channel == .follow, action: { onChannel(.follow) }))
             }
-            out += slotIDs.enumerated().compactMap { index, id in
-                slotEntry(id) ?? slotEntry(DYConceptNavSlots.defaults[index])
+            var usedSlots = Set<String>()
+            out += slotIDs.compactMap { id -> Entry? in
+                if let e = slotEntry(id), usedSlots.insert(e.id).inserted { return e }
+                for fallback in DYConceptNavSlots.defaults where !slotIDs.contains(fallback) && !usedSlots.contains(fallback) {
+                    if let e = slotEntry(fallback), usedSlots.insert(e.id).inserted { return e }
+                }
+                return nil
             }
             out.append(moreEntry)
             return out

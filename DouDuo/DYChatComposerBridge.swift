@@ -33,15 +33,178 @@ enum DYChatComposerBridge {
     enum ImageSendResult: String { case sent, sendUnconfirmed, uploadUnavailable, modalUnavailable, conversationChanged }
 
     static func sendImage(_ web: WKWebView, id: String, data: Data, fileName: String, mime: String) async -> ImageSendResult {
-        let raw = try? await web.callAsyncJavaScript(sendImageJS, arguments: [
+        let raw = try? await web.callAsyncJavaScript(activeConversationJS + sendImageJS, arguments: [
             "id": id, "b64": data.base64EncodedString(), "name": fileName, "mime": mime
         ], contentWorld: .page)
         return (raw as? String).flatMap(ImageSendResult.init(rawValue:)) ?? .uploadUnavailable
     }
 
+    /// 读取并核对抖音网页当前真实打开的会话（绝不单信 window.__ddNativeChatID）。
+    /// - `uniqueIDs` 非空时：所有可读来源（conversationStore / 右侧面板与输入框 React fiber / 气泡 conversationId / 选中行）
+    ///   必须全部等于目标会话 ID，出现任意冲突或不一致立刻拦截。
+    /// - `uniqueIDs` 为空时：若已知标题则要求右侧头部标题匹配；若既读不到 ID 也读不到标题（且不允许未校验）则拦截。
+    static let activeConversationJS = #"""
+    const __ddNormCID = v => {
+      if (v == null || typeof v === 'boolean') return '';
+      const s = (typeof v === 'string' || typeof v === 'number') ? String(v).trim() : '';
+      if (!s || s === '0' || s === 'null' || s === 'undefined' || /\s/.test(s)) return '';
+      return s.startsWith('conversation:') ? s.slice('conversation:'.length) : s;
+    };
+    const __ddObjCID = v => {
+      if (v == null) return '';
+      if (typeof v === 'string' || typeof v === 'number') return __ddNormCID(v);
+      if (typeof v !== 'object' || Array.isArray(v) || v instanceof Map || v instanceof Set) return '';
+      return __ddNormCID(v.id ?? v.conversationId ?? v.conversation_id);
+    };
+    const __ddNormTitle = s => String(s || '').replace(/[（(]\d+[)）]\s*$/, '').replace(/\s+/g, ' ').trim();
+    const __ddInspectActiveChat = (expectedCID = '') => {
+      const ids = [];
+      const add = (source, raw) => {
+        const val = __ddNormCID(raw);
+        if (!val) return;
+        if (source.startsWith('bubble:') && expectedCID && val.includes(':') !== expectedCID.includes(':')) {
+          try {
+            const store = window.conversationStore;
+            const conv = store && (store.conversationMap?.get?.(expectedCID) || store.strangerConversationMap?.get?.(expectedCID));
+            const sid = __ddNormCID(conv?.shortId ?? conv?.conversationShortId);
+            if (!sid) return;
+            ids.push({ source, id: val === sid ? expectedCID : val });
+            return;
+          } catch (_) { return; }
+        }
+        if (!ids.some(x => x.source === source && x.id === val)) ids.push({ source, id: val });
+      };
+      const storeKeys = [];
+      try {
+        const store = window.conversationStore;
+        if (store && typeof store === 'object') {
+          const named = ['curConversation', 'currentConversation', 'activeConversation', 'selectedConversation', 'curConv',
+            'curConversationId', 'currentConversationId', 'activeConversationId', 'selectedConversationId',
+            'curConvId', 'curConversationID', 'currentConversationID'];
+          for (const k of named) {
+            try {
+              const v = store[k];
+              if (v != null) {
+                const isIdKey = /id$/i.test(k);
+                const extracted = isIdKey ? __ddNormCID(v) : (typeof v === 'object' ? __ddObjCID(v) : __ddNormCID(v));
+                if (extracted) add('store:' + k, extracted);
+              }
+            } catch (_) {}
+          }
+          for (const k of Object.keys(store)) {
+            if (storeKeys.length < 25) storeKeys.push(k);
+            if (named.includes(k)) continue;
+            if (!/^(cur|current|active|selected)(conv|chat)/i.test(k)) continue;
+            if (/map|list|set|history|scroll|cache|draft|unread|pending|prev|last/i.test(k)) continue;
+            try {
+              const v = store[k];
+              const extracted = /id$/i.test(k) ? __ddNormCID(v) : (typeof v === 'object' ? __ddObjCID(v) : __ddNormCID(v));
+              if (extracted) add('store:' + k, extracted);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      const anchors = [
+        ['header', document.querySelector('[class*="RightPanelHeaderconvHeader"]')],
+        ['editor', document.querySelector('[class*="messageMsgInputinputRow"] [contenteditable]')],
+        ['inputRow', document.querySelector('[class*="messageMsgInputinputRow"]')],
+        ['msgList', document.querySelector('[class*="messageMessageListwrapper"]')],
+        ['rightPanel', document.querySelector('[class*="componentsRightPanelwrapper"]')]
+      ];
+      const fiberSeen = new Set();
+      for (const [label, el] of anchors) {
+        if (!el) continue;
+        const fk = Object.keys(el).find(k => k.startsWith('__reactFiber'));
+        let f = fk ? el[fk] : null;
+        for (let depth = 0; f && depth < 20 && !fiberSeen.has(f); depth++, f = f.return) {
+          fiberSeen.add(f);
+          if (f.stateNode && f.stateNode.nodeType === 1 && (f.stateNode === document.body || f.stateNode === document.documentElement)) break;
+          const p = f.memoizedProps;
+          if (p && typeof p === 'object') {
+            if (p.conversation) add('fiber:' + label + '.conversation', __ddObjCID(p.conversation));
+            if (p.curConversation) add('fiber:' + label + '.curConversation', __ddObjCID(p.curConversation));
+            if (p.currentConversation) add('fiber:' + label + '.currentConversation', __ddObjCID(p.currentConversation));
+            if (p.activeConversation) add('fiber:' + label + '.activeConversation', __ddObjCID(p.activeConversation));
+            if (p.selectedConversation) add('fiber:' + label + '.selectedConversation', __ddObjCID(p.selectedConversation));
+            for (const pk of ['conversationId', 'conversationID', 'convId']) {
+              if (p[pk] != null) add('fiber:' + label + '.' + pk, p[pk]);
+            }
+          }
+        }
+      }
+      const listRoot = document.querySelector('[class*="messageMessageListwrapper"]') || document.querySelector('[class*="componentsRightPanelwrapper"]');
+      if (listRoot) {
+        const bubbles = [...listRoot.querySelectorAll('[data-e2e="msg-item-content"]')].slice(-3);
+        for (const b of bubbles) {
+          const bSeen = new Set();
+          for (let n = b, nd = 0; n && nd < 4; n = n.parentElement, nd++) {
+            for (const k of Object.keys(n)) {
+              if (k.startsWith('__reactProps') && n[k]?.message && typeof n[k].message === 'object') {
+                add('bubble:conversationId', n[k].message.conversationId ?? n[k].message.conversation_id);
+              }
+              if (!k.startsWith('__reactFiber')) continue;
+              for (let f = n[k], d = 0; f && d < 16 && !bSeen.has(f); f = f.return, d++) {
+                bSeen.add(f);
+                const m = f.memoizedProps?.message;
+                if (m && typeof m === 'object') add('bubble:conversationId', m.conversationId ?? m.conversation_id);
+              }
+            }
+          }
+        }
+      }
+      try {
+        const selRows = [...document.querySelectorAll('[data-e2e="conversation-item"]')].filter(e => {
+          if (e.getAttribute('aria-selected') === 'true') return true;
+          const cls = String(e.className || '');
+          return /(isActive|isSelected|selected|itemactive|activeitem|curitem|currentitem|__active|--active)/i.test(cls)
+            && !/online|hover|stick|unread|inactive|reactive|lastactive/i.test(cls);
+        });
+        if (selRows.length === 1) {
+          const fk = Object.keys(selRows[0]).find(k => k.startsWith('__reactFiber'));
+          let f = fk ? selRows[0][fk] : null;
+          for (let i = 0; f && i < 8; i++, f = f.return) {
+            if (f.memoizedProps?.conversation) {
+              add('row:selected', __ddObjCID(f.memoizedProps.conversation));
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+      const uniqueIDs = [...new Set(ids.map(x => x.id))];
+      const headerEl = document.querySelector('[class*="RightPanelHeadertitle"]')
+        || document.querySelector('#ei-conversation-header-info [class*="title"]');
+      const headerTitle = (headerEl?.textContent || '').trim();
+      const hasEditor = !!document.querySelector('[class*="messageMsgInputinputRow"] [contenteditable]');
+      return { ids, uniqueIDs, storeKeys, headerTitle, hasEditor };
+    };
+    const __ddVerifyActiveChat = (expectedFullID, expectedName = '', allowTitleFallback = true) => {
+      const cid = expectedFullID && expectedFullID.startsWith('conversation:')
+        ? expectedFullID.slice('conversation:'.length) : '';
+      const info = __ddInspectActiveChat(cid);
+      if (info.uniqueIDs.length > 0) {
+        if (!cid) return { ok: false, reason: 'unexpected-id-for-non-cid', info };
+        const allMatch = info.uniqueIDs.every(x => x === cid);
+        return { ok: allMatch, reason: allMatch ? 'id-match' : 'id-mismatch', info };
+      }
+      if (!allowTitleFallback) {
+        return { ok: false, reason: 'no-id-source', info };
+      }
+      const wantTitle = __ddNormTitle(expectedName);
+      const gotTitle = __ddNormTitle(info.headerTitle);
+      if (wantTitle && gotTitle) {
+        const match = gotTitle === wantTitle;
+        return { ok: match, reason: match ? 'title-match' : 'title-mismatch', info };
+      }
+      if (wantTitle && !gotTitle) {
+        return { ok: false, reason: 'no-header-title', info };
+      }
+      return { ok: false, reason: 'unverified', info };
+    };
+    """#
+
     static let sendImageJS = #"""
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-    if(window.__ddNativeChatID!==id) return 'conversationChanged';
+    if(window.__ddNativeChatID!==id || !__ddVerifyActiveChat(id, window.__ddNativeChatTitle || '', true).ok) return 'conversationChanged';
     const row=document.querySelector('[class*="messageMsgInputinputRow"]');
     const input=row?.querySelector('[class*="messageMsgInputinputAction"] input.semi-upload-hidden-input');
     if(!input) return 'uploadUnavailable';
@@ -60,7 +223,7 @@ enum DYChatComposerBridge {
       if(!sure) await sleep(50);
     }
     if(!sure) return 'modalUnavailable';
-    if(window.__ddNativeChatID!==id) {
+    if(window.__ddNativeChatID!==id || !__ddVerifyActiveChat(id, window.__ddNativeChatTitle || '', true).ok) {
       document.querySelector('.semi-modal [class*="MsgInputSendFileModalbtnCancle"]')?.click();
       return 'conversationChanged';
     }
@@ -73,7 +236,7 @@ enum DYChatComposerBridge {
     """#
 
     private static func evaluate(_ web: WKWebView, id: String, script: String, values: [String: Any]) async throws -> Snapshot {
-        let raw = try await web.callAsyncJavaScript(DYChatWebBridge.helpersJS + helpersJS + script,
+        let raw = try await web.callAsyncJavaScript(DYChatWebBridge.helpersJS + activeConversationJS + helpersJS + script,
             arguments: values.merging(["id": id]) { _, new in new }, contentWorld: .page)
         if let code = raw as? String, let failure = EditFailure(rawValue: code) { throw failure }
         guard let raw = raw as? String, let data = raw.data(using: .utf8),
@@ -84,8 +247,9 @@ enum DYChatComposerBridge {
     }
 
     static let helpersJS = #"""
-    const failure=code=>typeof isDraftWrite==='undefined'?null:code;
-    if (window.__ddNativeChatID !== id) return failure('conversationChanged');
+    const failure=code=>typeof isDraftWrite!=='undefined'?code:(typeof action!=='undefined'&&action==='send'?'sendUnavailable':null);
+    const activeMatch=()=>window.__ddNativeChatID === id && __ddVerifyActiveChat(id, window.__ddNativeChatTitle || '', true).ok;
+    if (!activeMatch()) return failure('conversationChanged');
     const row = document.querySelector('[class*="messageMsgInputinputRow"]');
     const element = row?.querySelector('[contenteditable]');
     let fiber = element?.[Object.keys(element).find(k=>k.startsWith('__reactFiber'))], editor;
@@ -99,7 +263,7 @@ enum DYChatComposerBridge {
     const actions=()=>row.querySelector('[class*="messageMsgInputinputAction"]');
     const sendButton=()=>actions()?.querySelector('.e2e-send-msg-btn');
     const snapshot=()=>{
-      if(window.__ddNativeChatID!==id || !element.isConnected) return null;
+      if(!activeMatch() || !element.isConnected) return null;
       const latestZone=editor.getContentState().getZoneState('0');
       if(!latestZone) return null;
       const map=textMap(latestZone),point=modelPoint(latestZone,map,0);
@@ -176,7 +340,7 @@ enum DYChatComposerBridge {
     }
     // The webpage may commit a new editor state on its next update.
     for(let attempt=0;attempt<=8;attempt++) {
-      if(window.__ddNativeChatID!==id || !element.isConnected) return 'conversationChanged';
+      if(!activeMatch() || !element.isConnected) return 'conversationChanged';
       if(rawText()===text) {
         const updated=snapshot();
         if(updated) return updated;
@@ -193,12 +357,13 @@ enum DYChatComposerBridge {
     if(action==='emoji') target=actions()?.querySelector('[class*="messageMsgInputiconAction"]');
     if(action==='send') {
       for(let attempt=0;attempt<=8;attempt++) {
-        if(window.__ddNativeChatID!==id || !element.isConnected || rawText()!==expected) return 'sendUnavailable';
+        if(!activeMatch() || !element.isConnected || rawText()!==expected) return 'sendUnavailable';
         target=sendButton();
         if(target && !target.disabled && target.getAttribute('aria-disabled')!=='true' && Number(getComputedStyle(target).opacity)>0.5) {
+          if(!activeMatch()) return 'sendUnavailable';
           invoke(target);
           for(let confirmation=0;confirmation<=20;confirmation++) {
-            if(window.__ddNativeChatID!==id || !element.isConnected) return 'sendUnconfirmed';
+            if(!activeMatch() || !element.isConnected) return 'sendUnconfirmed';
             if(rawText()==='') {
               const updated=snapshot();
               if(updated) return updated;

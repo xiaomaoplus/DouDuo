@@ -49,9 +49,9 @@ class OrientationLock(unittest.TestCase):
 class NavSlots(unittest.TestCase):
     def test_recommend_and_more_fixed(self):
         i = CHROME.index("if showsChannels {")
-        block = CHROME[i:i + 700]
+        block = CHROME[i:CHROME.index("return out", i) + 10]
         self.assertIn('Entry(id: "recommend"', block)
-        self.assertIn("slotIDs.compactMap(slotEntry)", block)
+        self.assertIn("slotIDs.compactMap", block)
         self.assertIn("out.append(moreEntry)", block)
         self.assertLess(block.index('"recommend"'), block.index("slotIDs"))
 

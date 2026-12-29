@@ -49,7 +49,7 @@ struct DYCommentRecoveryScreen: View {
                 Section {
                     Text(message)
                     if sessionGone {
-                        Button("重新登录") { showLogin = true }
+                        Button("重新登录") { confirmCleanup = true }.disabled(busy)
                     }
                     Button("保留登录，打开网页版检查验证") { showWeb = true }
                     Button("核验当前账号资料") { Task { await verify() } }
@@ -92,8 +92,7 @@ struct DYCommentRecoveryScreen: View {
                 Task { @MainActor in
                     busy = true
                     onVerified(false)
-                    await DYAccountStore.shared.signOut()
-                    bridge.reload()
+                    await DYAccountStore.shared.prepareRelogin(bridge)
                     busy = false
                     showLogin = true
                 }

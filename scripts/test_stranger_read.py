@@ -16,7 +16,7 @@ check("cache.markConversationReadLocally(row.id, lastMessageID: row.lastMessageI
 mk = m[m.index("    func markConversationReadLocally("):m.index("    func isUnfollowed(")]
 check("clearStrangerBadge(rowID)" in mk, "标已读时陌生人列表那一行一起清")
 check("strangerUnread = strangerRows.reduce(" in mk, "陌生人总未读跟着重算")
-check("readMarks.covers(r.id, lastMessageID: r.lastMessageID)" in mk, "本机看过且没有新消息的行不显示未读")
+check("readMarks.covers(r.id, lastMessageID: r.readMarkToken)" in mk, "本机看过且没有新消息的行不显示未读")
 check(m.count("let rows = cache.applyReadMarks(fetched)") == 2, "原生 / 网页两条刷新路径都套本机已读")
 check("guard page > 0 else { throw error }" in im, "陌生人列表翻页被 409 限流时保留第一页，不整表退回网页")
 import re

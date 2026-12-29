@@ -109,6 +109,7 @@ final class DYMessageCache: ObservableObject {
     func markConversationReadLocally(_ rowID: String, lastMessageID: String?) -> [DYConversationRow] {
         readMarks.mark(rowID, lastMessageID: lastMessageID)
         snapshot.localReadMarks = readMarks.storage
+        saveReadState()
         for i in snapshot.conversations.indices where snapshot.conversations[i].id == rowID && !snapshot.conversations[i].badge.isEmpty {
             snapshot.conversations[i].badge = ""
         }
@@ -131,13 +132,16 @@ final class DYMessageCache: ObservableObject {
         let now = Date()
         for g in groups {
             let currentShown = snapshot.counts[g] ?? 0
-            let raw = max(lastServerNoticeCounts[g] ?? 0, (noticeBaseline[g] ?? 0) + currentShown)
+            let raw = lastServerNoticeCounts[g] ?? ((noticeBaseline[g] ?? 0) + currentShown)
             if raw > 0 { noticeBaseline[g] = max(noticeBaseline[g] ?? 0, raw) }
-            justRead[g] = now
+            justRead.removeValue(forKey: g)
+            if snapshot.mutedAt == nil { snapshot.mutedAt = [:] }
+            snapshot.mutedAt?[g] = now.timeIntervalSince1970
             snapshot.counts[g] = 0
         }
         snapshot.localReadMarks = readMarks.storage
         snapshot.noticeReadBaseline = noticeBaseline
+        saveReadState()
         if !groups.isEmpty {
             let remainingNotices = [DYNoticeGroup.comment, .digg, .fans, .system].reduce(0) { $0 + (snapshot.counts[$1.rawValue] ?? 0) }
             lastNoticeBadge = remainingNotices
@@ -237,6 +241,7 @@ final class DYMessageCache: ObservableObject {
         var deletedConversations: [String: Double]?
         var localReadMarks: [String: String]?
         var noticeReadBaseline: [Int: Int]?
+        var mutedAt: [Int: Double]?
     }
     var snapshot = { var s = Snapshot(); s.v = Snapshot.currentV; return s }()
     let chatModel = DouyinWebModel()
@@ -252,7 +257,34 @@ final class DYMessageCache: ObservableObject {
     /// 缓存落盘：JSON 编码 + 原子写全部放并发队列，主线程不再被几百 KB 的编码/写盘卡住。
     /// 同一时刻只跑一次，期间新的 save() 只更新「待写快照」，结束时写最新那份。
     private let saveQueue = DispatchQueue(label: "ddmsgcache.save", qos: .utility)
-    private var savePending: Snapshot?
+    private var savePending: [URL: Snapshot] = [:]
+    private var readOwner: String?
+    private struct ReadState: Codable {
+        let marks: [String: String]
+        let baseline: [Int: Int]
+        let mutedAt: [Int: Double]
+    }
+    private static func readURL(_ id: String) -> URL {
+        let key = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("message-read-v1").appendingPathComponent(key + ".json")
+    }
+    func forgetReadOwner(_ id: String) {
+        if readOwner == id { readOwner = nil }
+        let url = Self.readURL(id)
+        saveQueue.async { try? FileManager.default.removeItem(at: url) }
+    }
+    private func saveReadState() {
+        guard let id = readOwner else { return }
+        let url = Self.readURL(id)
+        let state = ReadState(marks: readMarks.storage, baseline: noticeBaseline, mutedAt: snapshot.mutedAt ?? [:])
+        saveQueue.async {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(state).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch { DYLiveModel.log("DDMSGCACHE read state save failed") }
+        }
+    }
     private var saveRunning = false
     private var file: URL? {
         #if DEBUG
@@ -278,7 +310,9 @@ final class DYMessageCache: ObservableObject {
         let fm = FileManager.default
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        try? fm.removeItem(at: support.appendingPathComponent("message-cache-v3/\(scope).json"))
+        let snapshotURL = support.appendingPathComponent("message-cache-v3/\(scope).json")
+        shared.savePending[snapshotURL] = nil
+        shared.saveQueue.async { try? FileManager.default.removeItem(at: snapshotURL) }
         try? fm.removeItem(at: support.appendingPathComponent("people-cache-v1/\(scope).json"))
         let chats = caches.appendingPathComponent("native-chat", isDirectory: true)
         let prefix = scope.replacingOccurrences(of: "[^A-Za-z0-9_]", with: "_", options: .regularExpression) + "_"
@@ -291,9 +325,33 @@ final class DYMessageCache: ObservableObject {
         DYLiveModel.log("DDACCOUNT purge caches scope=\(scope.prefix(6))")
     }
     /// 切账号（登录/退出）时调用，下次进信息页重新核对
-    func invalidateScope() { scopeCheckedAt = .distantPast }
+    private var revision = 0
+    private var preparing: Task<Void, Never>?
+    func invalidateScope() {
+        revision &+= 1
+        scopeCheckedAt = .distantPast
+        preparing = nil
+    }
 
     func prepare() async {
+        if let preparing {
+            let version = revision
+            await preparing.value
+            if version != revision { await prepare() }
+            return
+        }
+        if !scope.isEmpty, Date().timeIntervalSince(scopeCheckedAt) < 300 {
+            DYPeopleCache.shared.activate(scope: scope)
+            return
+        }
+        let version = revision
+        let task = Task { @MainActor in await self.loadScope(version) }
+        preparing = task
+        await task.value
+        if version == revision { preparing = nil } else { await prepare() }
+    }
+
+    private func loadScope(_ version: Int) async {
         #if DEBUG
         if DYMessageFixture.enabled {
             if scope != DYMessageFixture.scope {
@@ -308,39 +366,45 @@ final class DYMessageCache: ObservableObject {
             return
         }
         #endif
-        // 进信息页的首屏要快：同一账号刚确认过（5 分钟内）就直接用缓存，不再读全部 cookie
-        // （getAllCookies + 哈希实测占首屏 ~100ms，是「点信息要卡一下」的主要来源）
-        if !scope.isEmpty, Date().timeIntervalSince(scopeCheckedAt) < 300 {
-            DYPeopleCache.shared.activate(scope: scope)
-            return
-        }
-        defer { scopeCheckedAt = Date() }
         let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
         }
+        guard version == revision else { return }
         let next = Self.scope(of: cookies)
+        let owner = DYAccountStore.shared.readOwner(for: cookies)
         hasSession = next != Self.scope(of: [])
-        guard next != scope else { DYPeopleCache.shared.activate(scope: scope); return }
+        guard next != scope || readOwner != owner else {
+            scopeCheckedAt = Date()
+            DYPeopleCache.shared.activate(scope: scope)
+            return
+        }
         let changingAccount = !scope.isEmpty
+        let nextFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("message-cache-v3").appendingPathComponent(next + ".json")
+        let pending = savePending[nextFile]
+        let stateURL = owner.map { Self.readURL($0) }
+        let queue = saveQueue
+        let loadedPair: (Data?, Data?) = await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: (try? Data(contentsOf: nextFile), stateURL.flatMap { try? Data(contentsOf: $0) }))
+            }
+        }
+        let loaded = await Task.detached(priority: .userInitiated) {
+            loadedPair.0.flatMap { data in
+                (try? JSONDecoder().decode(Snapshot.self, from: data)).map { ($0, data) }
+            }
+        }.value
+        guard version == revision else { return }
         scope = next
+        readOwner = owner
+        justRead.removeAll()
         scopeGeneration &+= 1
         var fresh = Snapshot(); fresh.v = Snapshot.currentV
         snapshot = fresh; lastSavedData = nil
         // 读盘 + JSON 解码放后台：快照含会话、好友与各分组通知，几百 KB～几 MB，
         // 原来在主线程同步读，是「点信息页先卡一下」的另一半来源。
-        var loaded: (snapshot: Snapshot, data: Data)?
-        if let file {
-            loaded = await Task.detached(priority: .userInitiated) { () -> (Snapshot, Data)? in
-                guard let data = try? Data(contentsOf: file),
-                      let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
-                return (snap, data)
-            }.value
-        }
-        // 解码期间又切了账号（退出/换号）：这次读到的快照属于上一个账号，整份作废
-        guard scope == next else { scopeCheckedAt = .distantPast; return }
-        if let loaded {
-            var cached = loaded.snapshot
-            let data = loaded.data
+        if var cached = pending ?? loaded?.0 {
+            let data = pending == nil ? loaded?.1 : nil
             if cached.v < Snapshot.currentV {
                 // 旧缓存的评论通知没有 images 字段且 refresh 不会重取老通知：作废消息页重拉（朋友/会话历史保留）
                 cached.pages = [:]
@@ -360,8 +424,15 @@ final class DYMessageCache: ObservableObject {
         follow = snapshot.follow ?? [:]; follower = snapshot.follower ?? [:]; followChecked = []
         hiddenConversations = snapshot.hiddenConversations ?? [:]
         deletedConversations = snapshot.deletedConversations ?? [:]
+        if let data = loadedPair.1, let state = try? JSONDecoder().decode(ReadState.self, from: data) {
+            snapshot.localReadMarks = state.marks
+            snapshot.noticeReadBaseline = state.baseline
+            snapshot.mutedAt = state.mutedAt
+        }
         readMarks = DYConversationReadMarks(marks: snapshot.localReadMarks ?? [:])
         noticeBaseline = snapshot.noticeReadBaseline ?? [:]
+        if loadedPair.1 == nil { saveReadState() }
+        scopeCheckedAt = Date()
         lastServerNoticeCounts = [:]
         snapshot.conversations = applyReadMarks(snapshot.conversations)
         DYPeopleCache.shared.activate(scope: scope)
@@ -381,17 +452,17 @@ final class DYMessageCache: ObservableObject {
     }
     func retainChat() { retainedChatWeb = chatModel.web }
     func save() {
-        guard file != nil else { return }
-        savePending = snapshot
+        guard let file else { return }
+        savePending[file] = snapshot
         startSaveIfNeeded()
     }
 
     /// 只在主线程调用（DYMessageCache 是 @MainActor）
     private func startSaveIfNeeded() {
-        guard !saveRunning, let snap = savePending, let url = file else { return }
+        guard !saveRunning, let (url, snap) = savePending.first else { return }
         saveRunning = true
-        savePending = nil
-        let previous = lastSavedData
+        savePending[url] = nil
+        let previous = url == file ? lastSavedData : nil
         saveQueue.async { [weak self] in
             let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
             let data = try? encoder.encode(snap)
@@ -405,15 +476,16 @@ final class DYMessageCache: ObservableObject {
                 // 回到主线程才能碰 @MainActor 状态（assumeIsolated 是本工程在 GCD 回调里统一的写法）
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if let data, data != previous { self.lastSavedData = data }
+                    if self.file == url, let data, data != previous { self.lastSavedData = data }
                     self.saveRunning = false
-                    if self.savePending != nil { self.startSaveIfNeeded() }
+                    if !self.savePending.isEmpty { self.startSaveIfNeeded() }
                 }
             }
         }
     }
     func page(_ group: Int) -> DYCachedNoticePage? { snapshot.pages[String(group)] }
-    func refresh(_ group: Int, bridge: DouyinBridge) async throws -> DYCachedNoticePage {
+    func refresh(_ group: Int, bridge: DouyinBridge, currentCounts: [Int: Int]? = nil) async throws -> DYCachedNoticePage {
+        let version = revision, generation = scopeGeneration
         let account = scope, key = scope + "|" + String(group)
         if refreshing.contains(key) { return page(group) ?? DYCachedNoticePage() }
         refreshing.insert(key)
@@ -427,7 +499,7 @@ final class DYMessageCache: ObservableObject {
         var initialMore = false
         for batch in 0..<12 {
             let fresh = try await bridge.notices(group: group, maxTime: cursor, minTime: boundary)
-            guard scope == account else { throw CancellationError() }
+            guard version == revision, generation == scopeGeneration, scope == account else { throw CancellationError() }
             // 翻页游标要停在「已拉到的最后一页」之后：以前只记第 1 页的游标，空缓存首拉 3 页后，
             // 下滑分页从第 2 页重拉 → 全是已有的 → 列表不增长、转圈不再触发，就卡在第一屏
             if batch == 0 || old == nil { initialCursor = fresh.maxTime; initialMore = fresh.hasMore }
@@ -443,8 +515,32 @@ final class DYMessageCache: ObservableObject {
         let merged = Array(byID.values.sorted { $0.time == $1.time ? $0.id > $1.id : $0.time > $1.time }.prefix(500))
         let result = DYCachedNoticePage(items: merged, maxTime: old?.maxTime ?? initialCursor, hasMore: old?.hasMore ?? initialMore)
         if page(group) != result { snapshot.pages[String(group)] = result; save() }
+        if group == 700, let currentCounts { reconcileUnread(incoming, currentCounts) }
         DYLiveModel.log("DDMSGCACHE refresh group=\(group) min=\(boundary) new=\(incoming.filter { !known.contains($0.id) }.count) cached=\(merged.count)")
         return result
+    }
+    // 只用本次取回的未读明细给新通知计数托底，避免缓存中已在其他设备读过的旧行反复亮起。
+    private func reconcileUnread(_ incoming: [DYNotice], _ currentCounts: [Int: Int]) {
+        guard let cutoffs = snapshot.mutedAt else { return }
+        var changed = false
+        for (group, cutoff) in cutoffs {
+            guard let raw = currentCounts[group], raw > 0,
+                  let base = noticeBaseline[group], base > 0, justRead[group] == nil else { continue }
+            let ids = Set(incoming.compactMap { row -> String? in
+                guard !row.hasRead, row.time > cutoff, !row.id.isEmpty else { return nil }
+                switch (group, row.type) {
+                case (700, _), (2, 31), (3, 41), (401, 33): return row.id
+                default: return nil
+                }
+            })
+            let adjusted = min(base, max(0, raw - ids.count))
+            if adjusted < base { noticeBaseline[group] = adjusted; changed = true }
+        }
+        if changed {
+            snapshot.noticeReadBaseline = noticeBaseline
+            saveReadState()
+            save()
+        }
     }
     func store(_ page: DYCachedNoticePage, group: Int) { snapshot.pages[String(group)] = page; save() }
     /// 刚标已读的分组 → 时间。抖音标已读后未读数接口要过一会才归零，期间以本地 0 为准，
@@ -481,6 +577,7 @@ final class DYMessageCache: ObservableObject {
         for g in justRead.keys { out[g] = 0 }
         if baselineChanged {
             snapshot.noticeReadBaseline = noticeBaseline
+            saveReadState()
             save()
         }
         return out
@@ -525,15 +622,20 @@ final class DYMessageCache: ObservableObject {
         }
     }
     func markReadAfterExit(_ groups: Set<Int>, bridge: DouyinBridge) async {
+        let version = revision, generation = scopeGeneration
         clearCountsLocally(groups)
         for group in groups {
+            guard version == revision, generation == scopeGeneration else { return }
             do {
                 _ = try await bridge.notices(group: group, maxTime: 0, markRead: true)
+                guard version == revision, generation == scopeGeneration else { return }
                 updateReadPages(group)
                 DYLiveModel.log("DDNOTICE read-on-exit group=\(group)")
             } catch { DYLiveModel.log("DDNOTICE read-on-exit failed group=\(group)") }
         }
+        guard version == revision, generation == scopeGeneration else { return }
         if let values = try? await bridge.noticeCounts() {
+            guard version == revision, generation == scopeGeneration else { return }
             snapshot.counts = applyReadMask(Dictionary(values.map { ($0.group, $0.count) }, uniquingKeysWith: { a, _ in a }))
         }
         save()
@@ -574,10 +676,11 @@ struct DYConversationRow: Identifiable, Codable, Equatable {
     /// 网页 IM 会话类型：1 单聊 / 2 群聊
     var kind: Int?
 
-    /// 本地消红点用的消息水位标识：优先真实 lastMessageID，缺省退回时间与摘要组合（来新消息即变化）
+    /// 本地消红点用的消息水位标识：优先真实 lastMessageID，缺省退回稳定时间戳与摘要（避免相对时间文本变化导致红点反弹）
     var readMarkToken: String {
         if let lastMessageID, !lastMessageID.isEmpty { return lastMessageID }
-        return "\(time)|\(preview)"
+        if let lastMessageTime, lastMessageTime.isFinite, lastMessageTime > 0 { return "\(Int(lastMessageTime))|\(preview)" }
+        return preview
     }
     /// 单聊对方 sec_uid，用来查关注关系
     var sec: String?
@@ -2504,8 +2607,7 @@ struct DYMessagesScreen: View {
         const lastMessageTime = Number.isFinite(created) && created > 0 ? (created > 1e11 ? created / 1000 : created) : null;
         const id = stranger ? 'stranger-aggregate' : typeof c?.id === 'string' && c.id ? 'conversation:' + c.id : name + '|' + (avatar || '') + '|' + stranger;
         const flame = e.querySelector('[class*="commonStreakstreakContainer"]');
-        const streak = flame ? {text:flame.textContent.trim(),icon:flame.querySelector('img')?.src || null,
-          statusLabel:[flame.title,flame.getAttribute('aria-label'),flame.querySelector('img')?.alt,flame.querySelector('img')?.title].filter(Boolean).join(' ')} : null;
+        const streak = flame ? {text:flame.textContent.trim(),icon:flame.querySelector('img')?.src || null} : null;
         return { id, name, avatar, preview, time, badge: badgeOf(e), index: String(idx), stranger, streak, lastMessageTime, lastMessageID,
                  isPinned: String(e.className || '').includes('isStickOnTop'),
                  kind: c ? Number(c.type) : null, sec: c?.toParticipantSecUserId || null };
@@ -2812,12 +2914,24 @@ struct DYMessagesScreen: View {
         if DYMessageFixture.enabled { return }
         #endif
         DYLiveModel.log("DDMSGCACHE restore root=\(recent.count) chats=\(conversations.count) friends=\(friends.count)")
-        if let groups = try? await bridge.noticeCounts() {
-            counts = cache.applyReadMask(Dictionary(groups.map { ($0.group, $0.count) }, uniquingKeysWith: { a, _ in a }))
+        let rootGeneration = cache.scopeGeneration
+        let groups = try? await bridge.noticeCounts()
+        guard rootGeneration == cache.scopeGeneration else { return }
+        let raw = groups.map { values in Dictionary(values.map { ($0.group, $0.count) }, uniquingKeysWith: { a, _ in a }) }
+        if let raw {
+            counts = cache.applyReadMask(raw)
             cache.snapshot.counts = counts
         }
         do {
-            recent = try await cache.refresh(700, bridge: bridge).items
+            let rows = try await cache.refresh(700, bridge: bridge, currentCounts: raw).items
+            guard rootGeneration == cache.scopeGeneration else { return }
+            recent = rows
+            if let groups, let raw {
+                counts = cache.applyReadMask(raw)
+                cache.snapshot.counts = counts
+                cache.lastNoticeBadge = cache.maskedBadge(groups)
+                cache.save()
+            }
             error = nil
         } catch {
             if recent.isEmpty { self.error = error.localizedDescription }
@@ -3740,7 +3854,10 @@ enum DYChatOpener {
         if !success { throw DYChatWebBridge.BridgeError.unavailable }
     }
 
+    private static var routeGeneration = 0
+
     static func open(_ row: DYConversationRow, web: WKWebView) async -> Result {
+        routeGeneration &+= 1
         let t0 = Date()
         await cancelStrangerScan()
         let tScan = Date()
@@ -3755,6 +3872,7 @@ enum DYChatOpener {
     }
 
     static func openForwarded(_ contact: DYForwardContact, web: WKWebView) async -> DYConversationRow? {
+        routeGeneration &+= 1
         await cancelStrangerScan()
         return await exclusive {
             visibleChatWeb = web
@@ -3848,22 +3966,61 @@ enum DYChatOpener {
             }
           }
           window.__ddOpenT = performance.now();
+          // 切换前先清空旧会话标记，防止异步切换期间旧输入框被误认成新会话
+          window.__ddNativeChatID = null;
+          window.__ddNativeChatTitle = null;
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const cid = id.startsWith('conversation:') ? id.slice('conversation:'.length) : '';
+          const waitVerified = async maxMS => {
+            const end = performance.now() + maxMS;
+            let lastCheck = __ddVerifyActiveChat(id, name, true);
+            while (performance.now() < end) {
+              lastCheck = __ddVerifyActiveChat(id, name, true);
+              if (lastCheck.ok && lastCheck.info.hasEditor) return lastCheck;
+              await sleep(60);
+            }
+            return lastCheck;
+          };
+          const store = window.conversationStore;
+          const storeConv = () => cid && store && (store.conversationMap?.get?.(cid) || store.strangerConversationMap?.get?.(cid));
+          let verified = null;
           if (!row) {
             // 虚拟列表 / 列表没渲染：走网页 IM 的会话仓库切换（与点击会话行同一个入口）
-            const store = window.conversationStore;
-            const cid = id.startsWith('conversation:') ? id.slice('conversation:'.length) : '';
-            const conv = cid && store && (store.conversationMap?.get?.(cid) || store.strangerConversationMap?.get?.(cid));
+            const conv = storeConv();
             if (!conv || typeof store.setCurConversation !== 'function') return 'miss';
             store.setCurConversation(conv, 'click_conversation');
-            for (let i = 0; i < 40 && !document.querySelector('[class*="messageMsgInputinputRow"] [contenteditable]'); i++) await new Promise(r => setTimeout(r, 100));
-            if (!document.querySelector('[class*="messageMsgInputinputRow"] [contenteditable]')) return 'miss';
+            verified = await waitVerified(4000);
           } else {
-            row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+            try { row.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+            row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+            verified = await waitVerified(450);
+            if (!verified.ok || !verified.info.hasEditor) {
+              row.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+              row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+              verified = await waitVerified(1200);
+            }
+            if ((!verified.ok || !verified.info.hasEditor) && typeof store?.setCurConversation === 'function') {
+              const conv = storeConv();
+              if (conv) {
+                store.setCurConversation(conv, 'click_conversation');
+                verified = await waitVerified(3000);
+              }
+            }
+          }
+          if (!verified || !verified.ok || !verified.info.hasEditor) {
+            window.__ddNativeChatID = null;
+            window.__ddNativeChatTitle = null;
+            const info = verified?.info || { ids: [], headerTitle: '', storeKeys: [], hasEditor: false };
+            const ids = (info.ids || []).slice(0, 6).map(x => x.source + '=' + String(x.id).slice(-6)).join(',');
+            const sk = (info.storeKeys || []).slice(0, 20).join(',');
+            return 'mismatch:' + (verified?.reason || 'unknown') + ' editor=' + !!info.hasEditor
+              + ' ids=[' + ids + '] hdr=' + (info.headerTitle ? '1' : '0') + ' sk=[' + sk + ']';
           }
           let style = document.getElementById('dd-chat-only');
           if (!style) { style = document.createElement('style'); style.id = 'dd-chat-only'; document.head.append(style); }
           style.textContent = appearanceCSS;
           window.__ddNativeChatID = id;
+          window.__ddNativeChatTitle = name || '';
           // The website also paints backdrops outside the IM ancestor chain.
           // Hide those existing siblings so transparent input chrome exposes
           // the native glass rather than the site's full-width page canvas.
@@ -3877,19 +4034,24 @@ enum DYChatOpener {
           window.__wuweiFixViewport?.();
           window.dispatchEvent(new Event('resize'));
           window.__ddOpenJS = Math.round(performance.now() - (window.__ddOpenT || performance.now()));
-          return 'ok';
+          return 'ok:' + verified.reason;
         """#
-        let r = try? await web.callAsyncJavaScript(script, arguments: ["id": row.id, "name": row.name, "avatar": row.avatar ?? "", "stranger": row.stranger ? "1" : "0", "appearanceCSS": chatChromeCSS], contentWorld: .page)
-        if (r as? String) == "ok" { return .opened }
-        DYLiveModel.log("DDCHAT opener miss stranger=\(row.stranger)")
+        let r = (try? await web.callAsyncJavaScript(DYChatComposerBridge.activeConversationJS + script, arguments: ["id": row.id, "name": row.name, "avatar": row.avatar ?? "", "stranger": row.stranger ? "1" : "0", "appearanceCSS": chatChromeCSS], contentWorld: .page)) as? String
+        if let r, r.hasPrefix("ok:") {
+            DYLiveModel.log("DDCHAT opener verify=\(r.dropFirst(3)) id=\(row.id.suffix(6)) stranger=\(row.stranger)")
+            return .opened
+        }
+        DYLiveModel.log("DDCHAT opener miss id=\(row.id.suffix(6)) stranger=\(row.stranger) detail=\(r ?? "nil")")
         return .notFound
     }
 
     static func restoreList(_ web: WKWebView, collapseStrangerPanel: Bool = false) async {
+        let gen = routeGeneration
         await cancelStrangerScan()
         await exclusive {
+        guard gen == routeGeneration else { return }
         visibleChatWeb = nil
-        _ = try? await web.evaluateJavaScript("document.getElementById('dd-chat-only')?.remove(); document.querySelectorAll('.dd-chat-ancestor').forEach(e=>e.classList.remove('dd-chat-ancestor')); document.querySelectorAll('.dd-chat-page-sibling').forEach(e=>e.classList.remove('dd-chat-page-sibling')); window.__ddNativeChatID=null; delete document.documentElement.dataset.ddNativeComposer; document.querySelectorAll('[class*=messageMsgInputinputRow]').forEach(e=>e.removeAttribute('aria-hidden')); document.querySelectorAll('[class*=messageMsgInputinputRow] [contenteditable]').forEach(e=>e.removeAttribute('inputmode')); true")
+        _ = try? await web.evaluateJavaScript("document.getElementById('dd-chat-only')?.remove(); document.querySelectorAll('.dd-chat-ancestor').forEach(e=>e.classList.remove('dd-chat-ancestor')); document.querySelectorAll('.dd-chat-page-sibling').forEach(e=>e.classList.remove('dd-chat-page-sibling')); window.__ddNativeChatID=null; window.__ddNativeChatTitle=null; delete document.documentElement.dataset.ddNativeComposer; document.querySelectorAll('[class*=messageMsgInputinputRow]').forEach(e=>e.removeAttribute('aria-hidden')); document.querySelectorAll('[class*=messageMsgInputinputRow] [contenteditable]').forEach(e=>e.removeAttribute('inputmode')); true")
         if collapseStrangerPanel { await collapseStranger(web) }
         }
     }
@@ -4256,10 +4418,20 @@ private struct DYBatchForwardPicker: View {
         let message = note
         var success = 0, attempted = 0
         var abortedForAuth = false
+        var pausedForBackground = false
+        var uncertain = false
 
         for (idx, person) in eligible.enumerated() {
             guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled else { break }
-            if await DYSessionWatch.shared.currentIsRevoked() {
+            if UIApplication.shared.applicationState != .active {
+                pausedForBackground = true
+                break
+            }
+            let session = await DYLoginState.sessionValue()
+            let revoked = await DYSessionWatch.shared.currentIsRevoked()
+            guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled,
+                  UIApplication.shared.applicationState == .active else { break }
+            if session == nil || revoked || model.loginRequired {
                 abortedForAuth = true
                 break
             }
@@ -4268,23 +4440,36 @@ private struct DYBatchForwardPicker: View {
             locked.insert(person.id)
             if await model.send(to: person, itemURL: item.webURL, note: message, item: item) != nil {
                 success += 1
-            } else if model.loginRequired || model.message.contains("重新登录") || model.message.contains("请先登录") {
+            } else if model.loginRequired || model.shareAuthFailed {
                 abortedForAuth = true
+                break
+            }
+            if model.requiresVerification(person, itemURL: item.webURL) {
+                uncertain = true
                 break
             }
             if idx + 1 < eligible.count {
                 let delay = Int.random(in: 5...15)
                 for left in stride(from: delay, through: 1, by: -1) {
                     guard visible, generation == DYMessageCache.shared.scopeGeneration, !Task.isCancelled else { break }
+                    if UIApplication.shared.applicationState != .active {
+                        pausedForBackground = true
+                        break
+                    }
                     progress = "已处理 \(attempted)/\(eligible.count)（成功 \(success)），随机等待 \(left) 秒后发下一位…"
                     try? await Task.sleep(for: .seconds(1))
                 }
+                if pausedForBackground { break }
             }
         }
         chosen.removeAll { locked.contains($0.id) }
         let remaining = total - attempted
         if abortedForAuth {
             progress = "检测到登录状态异常已停止：成功 \(success) · 待核对 \(attempted - success) · 未发送 \(remaining)"
+        } else if uncertain {
+            progress = "发送结果待核对，已停止：成功 \(success) · 待核对 \(attempted - success) · 未发送 \(remaining)"
+        } else if pausedForBackground {
+            progress = "应用切到后台已暂停：成功 \(success) · 待核对 \(attempted - success) · 未发送 \(remaining)"
         } else {
             progress = "成功 \(success) · 失败或待核对 \(attempted - success) · 未发送 \(remaining)"
         }
@@ -4923,6 +5108,7 @@ struct DYForwardOfficialScreen: View {
     @Published var loginRequired = false
     @Published var sending = false
     @Published var sendIssue: String?
+    private(set) var shareAuthFailed = false
     @Published private(set) var unconfirmedShares = Set<String>()
     @Published var pickerReady = false
     @Published var pickStatus = ""
@@ -5015,6 +5201,7 @@ struct DYForwardOfficialScreen: View {
         if accountScope != scope {
             stop(); web?.navigationDelegate = nil; retainedWeb = nil; web = nil
             navigationGeneration = UUID(); accountScope = scope
+            loginRequired = false; shareAuthFailed = false
             readyForSend = false; bridgeFailed = false; sending = false; lastRemoteRefresh = nil; expectedID = ""
         }
         let cache = DYPeopleCache.shared
@@ -5122,6 +5309,7 @@ struct DYForwardOfficialScreen: View {
         return true
     }
     func send(to contact: DYForwardContact, itemURL: URL, note: String = "", item: DYAweme? = nil) async -> DYForwardReceipt? {
+        shareAuthFailed = false
         // 好友列表是原生的；发送只在总闸打开时才走私信接口直发，否则交给后台网页分享框（官方 confirmSharee）
         if Self.nativeCard, DYNativeIM.directSendAllowed, !layoutFixture, let item, let conv = nativeConversationIDs[contact.id] {
             return await sendNative(to: contact, conversationID: conv, item: item, note: note)
@@ -5178,6 +5366,15 @@ struct DYForwardOfficialScreen: View {
         }
         guard !Task.isCancelled, !preparationCancelled, accountScope == account, expectedID == target else { return nil }
         guard readyForSend else { message = loginRequired ? "请先登录抖音，尚未发送" : "转发组件尚未就绪，尚未发送，请稍后重试"; return nil }
+        let liveCookies = await DYAccountStore.douyinCookies()
+        guard DYMessageCache.scope(of: liveCookies) == account,
+              liveCookies.contains(where: { $0.name == "sessionid" && !$0.value.isEmpty }) else {
+            shareAuthFailed = true
+            message = "登录已变化，尚未发送，请重新打开分享"
+            return nil
+        }
+        guard !Task.isCancelled, !preparationCancelled, accountScope == account, expectedID == target,
+              readyForSend, !loginRequired, sendingInBackground || UIApplication.shared.applicationState == .active else { return nil }
         dispatched = true
         message = "正在发送，请稍候…可关闭面板"
         do {
@@ -5198,7 +5395,13 @@ struct DYForwardOfficialScreen: View {
                     message = "分享成功"
                     return receipt
                 }
+                unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
                 message = "发送未确认，请到抖音消息核对，勿重复发送"
+            case "login", "note-login":
+                shareAuthFailed = true
+                loginRequired = true
+                unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
+                message = "登录异常，已停止，请核对分享和留言后重新登录"
             case "note-unavailable": message = "捎句话暂不可用，尚未发送，请稍后重试或清空附言"
             case "note-rejected": message = "视频已分享，但捎句话未发送成功，请到消息中核对，勿重复分享"
             case "note-unconfirmed": message = "视频已分享，捎句话发送结果未确认，请到消息中核对，勿重复分享"
@@ -5206,7 +5409,9 @@ struct DYForwardOfficialScreen: View {
             case "missing-recipient" where contact.kind == 2: message = "这个群暂时只能在抖音 App 里转发，尚未发送"
             case "missing-recipient" where Self.nativeCard: message = "网页分享列表里没有这位朋友，尚未发送；可在抖音 App 里转发"
             case "not-ready", "wrong-work", "missing-recipient": message = "当前作品或朋友列表已变化，请重新打开转发"
-            default: message = "发送未确认，请到抖音消息核对，勿重复发送"
+            default:
+                unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
+                message = "发送未确认，请到抖音消息核对，勿重复发送"
             }
             DYLiveModel.log("DDFORWARD send=\(response?["state"] ?? "unconfirmed") kind=\(contact.kind) source=\(response?["source"] ?? "unknown") elapsed_ms=\(response?["elapsed_ms"] ?? "unknown")")
         } catch {
@@ -5270,9 +5475,11 @@ struct DYForwardOfficialScreen: View {
             case DYIMError.rejected(let why) where why == "会话信息刷新失败" || why == "身份令牌获取失败":
                 message = "转发准备失败，尚未发送，请稍后重试"
             case DYIMError.sessionKicked:
+                shareAuthFailed = true
                 message = "抖音把这次转发判为异常，登录可能已失效，请重新登录"
                 unconfirmedShares.insert(account + "|" + target + "|" + contact.id)
             case DYIMError.noLogin:
+                shareAuthFailed = true
                 message = "请先登录抖音，尚未发送"
             case DYIMError.rejected:
                 message = "抖音未接受本次转发，请到消息中核对"
@@ -5733,6 +5940,10 @@ struct DYForwardOfficialScreen: View {
               if (!textMessage || JSON.parse(textMessage.content).text !== note) return {state: 'note-unavailable'};
             } catch (_) { return {state: 'note-unavailable'}; }
           }
+          const authFailure = r => [r, r?.error, r?.data].some(v =>
+            Number(v?.status_code ?? v?.statusCode ?? v?.code) === 8 ||
+            /未登录|请先登录|重新登录|登录已失效|not[ _-]?logged[ _-]?in|session[ _-]?(expired|kicked)/i.test(
+              [v?.message, v?.msg, v?.status_msg, v?.code, typeof v === 'string' ? v : ''].join(' ')));
           const videoResult = await new Promise(resolve => {
             let complete = false;
             const started = Date.now();
@@ -5744,11 +5955,11 @@ struct DYForwardOfficialScreen: View {
             const timer = setTimeout(() => finish('unconfirmed', 'timeout'), 20000);
             try {
               const pending = snapshot.confirm(user, kind(user) === 2 ? 'group' : 'user', snapshot.list,
-                response => finish(response?.success === true ? 'sent' : response?.success === false ? 'rejected' : 'unconfirmed', 'callback'));
+                response => finish(authFailure(response) ? 'login' : response?.success === true ? 'sent' : response?.success === false ? 'rejected' : 'unconfirmed', 'callback'));
               // 精确列表层的第四参由官方afterSend/onSendFinished调用，兼容新旧SDK。
               // Promise完成只代表函数返回，不是发送成功。
-              Promise.resolve(pending).catch(() => finish('unconfirmed', 'exception'));
-            } catch (e) { finish('unconfirmed', 'exception'); }
+              Promise.resolve(pending).catch(e => finish(authFailure(e) ? 'login' : 'unconfirmed', 'exception'));
+            } catch (e) { finish(authFailure(e) ? 'login' : 'unconfirmed', 'exception'); }
           });
           if (videoResult.state !== 'sent' || !hasNote) return videoResult;
           // Optional note follows the confirmed video via the same official IM
@@ -5764,11 +5975,12 @@ struct DYForwardOfficialScreen: View {
               const target = kind(user) === 2 ? {conversationId: identifier(user.uid)} : {uid: identifier(user.uid)};
               const pending = official.adapter.sendMessage({...target, conversationType: kind(user), messageInfo: textMessage,
                 options: {enter_method: 'share_board', beforeSend: () => {}, afterSend: result => {
+                  if (authFailure(result?.[0]?.[0]?.res)) return finish('note-login', 'callback');
                   const success = result?.[0]?.[0]?.res?.success;
                   finish(success === true ? 'sent' : success === false ? 'note-rejected' : 'note-unconfirmed', 'callback');
                 }}});
-              Promise.resolve(pending).catch(() => finish('note-unconfirmed', 'exception'));
-            } catch (_) { finish('note-unconfirmed', 'exception'); }
+              Promise.resolve(pending).catch(e => finish(authFailure(e) ? 'note-login' : 'note-unconfirmed', 'exception'));
+            } catch (e) { finish(authFailure(e) ? 'note-login' : 'note-unconfirmed', 'exception'); }
           });
         }
       };

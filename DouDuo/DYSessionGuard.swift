@@ -138,7 +138,6 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
                     DYLiveModel.log("DDSESSION restored from keychain, no prompt")
                     self.last = .some(await DYLoginState.sessionValue())
                 } else {
-                    DYStreakKeeper.shared.abortForSessionLoss(reason: "cookie-lost")
                     NotificationCenter.default.post(name: .dySessionLost, object: nil)
                 }
             }
@@ -225,7 +224,6 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
         let healthy = lastHealthy.map { "\(Int(at.timeIntervalSince($0)))s" } ?? "-"
         let recent = writes.map { "\($0.name)@\(Int(at.timeIntervalSince($0.at)))s" }.joined(separator: ",")
         DYLiveModel.log("DDSESSION revoked by server (cookie present) src=\(source.rawValue) lastOK=\(healthy) writes=\(recent.isEmpty ? "-" : recent)")
-        DYStreakKeeper.shared.abortForSessionLoss(reason: "server-revoked")
         if notify { NotificationCenter.default.post(name: .dySessionLost, object: DYSessionLostAlert.revoked) }
         return true
     }

@@ -64,8 +64,8 @@ struct DYSettingsScreen: View {
                     }
                     .accessibilityIdentifier("settings.group.feed")
                     NavigationLink { DYMessageSettingsPage(close: { dismiss() }) } label: {
-                        DDSettingRow(icon: "bell.badge.fill", tint: DDSettingTint.red, title: "私信与续火花",
-                                     subtitle: "私信横幅、自动续火花") { EmptyView() }
+                        DDSettingRow(icon: "bell.badge.fill", tint: DDSettingTint.red, title: "私信",
+                                     subtitle: "应用内私信通知横幅") { EmptyView() }
                     }
                     .accessibilityIdentifier("settings.group.messages")
                 } header: { Text("播放与内容") }
@@ -414,7 +414,7 @@ private struct DYFeedSettingsPage: View {
     }
 }
 
-/// 设置 → 私信与续火花
+/// 设置 → 私信
 private struct DYMessageSettingsPage: View {
     let close: () -> Void
     @AppStorage(DYDMNotificationSettings.notifyKey) private var dmNotifications = true
@@ -426,18 +426,9 @@ private struct DYMessageSettingsPage: View {
                     Toggle("应用内私信通知", isOn: $dmNotifications).labelsHidden().tint(Color(uiColor: .systemGreen))
                         .accessibilityIdentifier("settings.dm.notify")
                 }
-                NavigationLink {
-                    DYStreakSettingsScreen()
-                } label: {
-                    DDSettingRow(icon: "flame.fill", tint: DDSettingTint.orange, title: "自动续火花",
-                                 subtitle: "每天检查一次，今天还没聊过的会话才发") {
-                        EmptyView()
-                    }
-                }
-                .accessibilityIdentifier("settings.streak")
             }
         }
-        .modifier(DDSettingsPage(title: "私信与续火花", close: close))
+        .modifier(DDSettingsPage(title: "私信", close: close))
     }
 }
 

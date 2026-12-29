@@ -21,6 +21,40 @@ m.mark("c3", lastMessageID: nil)
 precondition(m.covers("c3", lastMessageID: nil) && !m.covers("c3", lastMessageID: "5"))
 print("PASS conversation read marks: cover older/equal, newer message reopens unread, per-conversation, no rollback")
 '''
-p = Path(os.environ.get('TMPDIR', '/tmp'))/'conversation-read-marks.swift'
-p.write_text(code)
-subprocess.run(['swift', str(p)], check=True)
+code += '''
+struct DYNotice {
+    let id: String
+    let type: Int
+    let time: Double
+    let hasRead: Bool
+}
+final class TestCache {
+    struct Snapshot {
+        var mutedAt: [Int: Double]? = [700:100, 2:100]
+        var noticeReadBaseline: [Int:Int]?
+    }
+    var snapshot = Snapshot()
+    var noticeBaseline = [700:10, 2:10]
+    var lastServerNoticeCounts = [Int:Int]()
+    func saveReadState() {}
+    func save() {}
+''' + s[s.index('    private func reconcileUnread'):s.index('    func store(_ page: DYCachedNoticePage')] + s[s.index('    private var justRead:'):s.index('    /// 上一次成功拉到的通知未读数')] + '''
+    func run() {
+        precondition(applyReadMask([700:12])[700] == 2)
+        let raw = [700:8, 2:8]
+        precondition(applyReadMask(raw)[700] == 0)
+        let rows = ["a","b","c","a"].map { DYNotice(id:$0,type:31,time:101,hasRead:false) }
+        reconcileUnread(rows + [DYNotice(id:"old",type:31,time:99,hasRead:false),
+                                DYNotice(id:"seen",type:31,time:110,hasRead:true)], raw)
+        precondition(applyReadMask(raw) == [700:3, 2:3])
+        reconcileUnread(rows, raw)
+        precondition(applyReadMask(raw)[700] == 3)
+        precondition(applyReadMask([700:9])[700] == 4)
+        precondition(applyReadMask([700:0])[700] == 0)
+        precondition(applyReadMask([700:1])[700] == 1)
+        print("PASS cross-device notice counts, duplicates, cutoff, repeat refresh, zero reset")
+    }
+}
+TestCache().run()
+'''
+subprocess.run(['swift', '-'], input=code, text=True, check=True)

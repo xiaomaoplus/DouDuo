@@ -475,7 +475,11 @@ extension DYRecommendFeedHost {
     /// 通知数接口失败时沿用上次的通知数，私信部分照样按缓存更新。
     func refreshNoticeUnread() async {
         let cache = DYMessageCache.shared
-        if let groups = try? await bridge.noticeCounts() { cache.lastNoticeBadge = cache.maskedBadge(groups) }
+        await cache.prepare()
+        let generation = cache.scopeGeneration
+        let groups = try? await bridge.noticeCounts()
+        guard generation == cache.scopeGeneration else { return }
+        if let groups { cache.lastNoticeBadge = cache.maskedBadge(groups) }
         let total = (cache.lastNoticeBadge ?? 0) + cache.conversationUnread
         if noticeUnread != total {
             DYLiveModel.log("DDNOTICE entry badge \(noticeUnread)->\(total) notice=\(cache.lastNoticeBadge ?? -1) chat=\(cache.conversationUnread)")

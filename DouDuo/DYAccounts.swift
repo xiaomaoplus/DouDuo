@@ -75,6 +75,7 @@ final class DYAccountStore: ObservableObject {
         if let i = accounts.firstIndex(where: { $0.id == user.uid }) { accounts[i] = entry } else { accounts.append(entry) }
         currentID = user.uid
         persist()
+        DYMessageCache.shared.invalidateScope()
         DYLiveModel.log("DDACCOUNT remember uid=…\(user.uid.suffix(4)) n=\(accounts.count) cookies=\(cookies.count)")
     }
 
@@ -98,7 +99,6 @@ final class DYAccountStore: ObservableObject {
         let restored = await Self.restoreWebStorage(extras.webStorage)
         currentID = account.id
         persist()
-        DYStreakKeeper.shared.noteFreshLogin()
         Self.clearAccountCaches()
         DYLiveModel.log("DDACCOUNT switch uid=…\(account.id.suffix(4)) cookies=\(cookies.count) \(extras.logSummary) webRestored=\(restored.map(String.init) ?? "fail")")
         #if DEBUG
@@ -107,13 +107,29 @@ final class DYAccountStore: ObservableObject {
         return true
     }
 
+    func prepareRelogin(_ bridge: DouyinBridge) async {
+        await signOut(forget: false, saveSnapshot: false)
+        bridge.reload()
+    }
+
+    // 只有当前会话与已保存的账号匹配，才允许复用该 UID 的本机已读记录。
+    func readOwner(for cookies: [HTTPCookie]) -> String? {
+        guard let id = currentID, !id.isEmpty,
+              let session = cookies.first(where: { $0.name == "sessionid" && $0.domain.hasSuffix("douyin.com") })?.value,
+              !session.isEmpty, let blob = Self.keychainGet(account: id, quiet: true),
+              let saved = Self.decode(blob),
+              saved.contains(where: { $0.name == "sessionid" && $0.value == session }) else { return nil }
+        return id
+    }
+
     /// 退出登录。
     /// - forget = true（「退出当前账号」）：连同本机存的登录信息、消息缓存一起删掉，账号从列表移除
     /// - forget = false（添加账号 / 重新登录前）：只清本机登录态，账号留在列表里可以切回来
-    func signOut(forget: Bool = false) async {
+    /// - saveSnapshot = false：服务端已作废本次登录时，不把已失效的旧凭据覆写进 Keychain
+    func signOut(forget: Bool = false, saveSnapshot: Bool = true) async {
         let leaving = currentID
         let scope = DYMessageCache.scope(of: await Self.douyinCookies())
-        if !forget { await refreshCurrentSnapshot() }
+        if !forget && saveSnapshot { await refreshCurrentSnapshot() }
         await Self.clearDouyinSession()
         // 原生扫码登录那一份也要清：不清的话原生请求仍按上一个账号发
         Self.clearNativeLogin()
@@ -143,6 +159,7 @@ final class DYAccountStore: ObservableObject {
     }
 
     private static func forget(_ id: String) {
+        DYMessageCache.shared.forgetReadOwner(id)
         keychainDelete(account: id)
         keychainDelete(account: extrasAccount(id))
     }

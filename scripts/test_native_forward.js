@@ -32,7 +32,7 @@ function fixture(options={}) {
   root.sibling = {memoizedProps:{shareStore:{awemeInfo:{awemeId:'other-work'}}}};
   const c = {window:{},location:{hostname: options.hostname || 'www.douyin.com',pathname:'/video/'+work},
     document:{querySelector:()=>options.missing ? null : panel},
-    setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout:()=>{}};
+    setTimeout:(fn,ms)=>{if(ms===200)queueMicrotask(fn);else timers.push(fn);return timers.length;},clearTimeout:()=>{}};
   if(options.noteAdapter) c.window.__ddOfficialIM=()=>({
     buildText:({text})=>({type:7,content:JSON.stringify({text})}),
     adapter:{sendMessage:request=>{
@@ -40,7 +40,7 @@ function fixture(options={}) {
       if(options.noteThrow) throw Error('synthetic note');
       // The official new-SDK adapter invokes this without checking the function.
       request.options.beforeSend([[{clientId:'offline-only'}]]);
-      if(!options.noteTimeout) request.options.afterSend([[{res:{success:options.noteSuccess !== false}}]]);
+      if(!options.noteTimeout) request.options.afterSend([[{res:options.noteResponse || {success:options.noteSuccess !== false}}]]);
       return Promise.resolve();
     }}
   });
@@ -64,6 +64,18 @@ function fixture(options={}) {
   await check('group dispatch preserves canonical group identity',async()=>{
     const f=fixture();assert.equal((await f.api.send(work,'2|'+group.uid)).state,'sent');
     assert.equal(f.sends[0][0],group);assert.equal(f.sends[0][1],'group');
+  });
+  await check('login failure stops before note and preserves the auth signal',async()=>{
+    for(const response of [{success:false,status_code:8},{success:false,error:{message:'请先登录'}}]){
+      const f=fixture({noteAdapter:true,response});
+      assert.equal((await f.api.send(work,'1|'+alice.uid,'note')).state,'login');
+      assert.equal(f.notes.length,0);assert.equal(f.sends.length,1);
+    }
+  });
+  await check('note login failure does not repeat the video',async()=>{
+    const f=fixture({noteAdapter:true,noteResponse:{success:false,msg:'session expired'}});
+    assert.equal((await f.api.send(work,'1|'+alice.uid,'note')).state,'note-login');
+    assert.equal(f.notes.length,1);assert.equal(f.sends.length,1);
   });
   await check('business rejection is not success',async()=>{
     const f=fixture({success:false});assert.equal((await f.api.send(work,'1|'+alice.uid)).state,'rejected');

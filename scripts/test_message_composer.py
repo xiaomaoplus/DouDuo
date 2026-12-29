@@ -20,10 +20,11 @@ runner = r'''
  const check=(v,m)=>{if(!v)throw Error(m)};
  document.querySelector('[data-id="fixture-a"]').dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));
  window.__ddNativeChatID='conversation:fixture-a';
- const run=async(id,previous,text)=>{const isDraftWrite=true; HELPERS COMPOSER EDIT};
- const read=async(id)=>{HELPERS COMPOSER return snapshot();};
- const openEmoji=async(id,expected,start,length)=>{const action='emoji'; HELPERS COMPOSER ACTION};
- const dispatchTest=async(id,expected)=>{const action='send'; HELPERS COMPOSER ACTION};
+ window.__ddNativeChatTitle='青禾';
+ const run=async(id,previous,text)=>{const isDraftWrite=true; HELPERS ACTIVE COMPOSER EDIT};
+ const read=async(id)=>{HELPERS ACTIVE COMPOSER return snapshot();};
+ const openEmoji=async(id,expected,start,length)=>{const action='emoji'; HELPERS ACTIVE COMPOSER ACTION};
+ const dispatchTest=async(id,expected)=>{const action='send'; HELPERS ACTIVE COMPOSER ACTION};
  const el=document.querySelector('[contenteditable]');
  const api=el.__reactFiber$fixture.memoizedProps.editor;
  let selection;
@@ -84,10 +85,41 @@ runner = r'''
  check(await dispatchTest('conversation:fixture-a','wrong draft')==='sendUnavailable' && clicks===0,'do not dispatch unconfirmed text');
  const receipt=JSON.parse(await dispatchTest('conversation:fixture-a',rich.text));
  check(receipt.text==='' && clicks===1,'dispatch once and wait for the editor to clear');
+ // Cross-conversation guard: even if __ddNativeChatID lies, a mismatched active store/fiber/title must block edit & send.
+ window.__ddNativeChatID='conversation:fixture-a';
+ window.__ddNativeChatTitle='青禾';
+ window.conversationStore={curConversation:{id:'fixture-b'}};
+ check(await run('conversation:fixture-a','','must-block')==='conversationChanged','block write when store points to another conversation');
+ check(await dispatchTest('conversation:fixture-a','')==='sendUnavailable' && clicks===1,'block send when store points to another conversation');
+ window.conversationStore={curConversation:{id:'fixture-a'}};
+ check(JSON.parse(await read('conversation:fixture-a')).text==='','allow when store matches active conversation');
+ delete window.conversationStore;
+ // When no ID source exists, mismatched OR missing expected title must fail-closed.
+ window.__ddNativeChatTitle='其他联系人';
+ check(await run('conversation:fixture-a','','must-block-title')==='conversationChanged','block write when header title mismatches');
+ delete window.__ddNativeChatTitle;
+ check(await run('conversation:fixture-a','','must-block-empty-expected')==='conversationChanged','block write when no ID source and no expected title');
+ window.__ddNativeChatTitle='青禾';
+ // Multiple conflicting sources (e.g. stale bubble still belongs to fixture-b while store switched to fixture-a) must block.
+ window.conversationStore={curConversation:{id:'fixture-a'}};
+ const staleBubble=document.createElement('div');
+ staleBubble.dataset.e2e='msg-item-content';
+ staleBubble.__reactProps$fixture={message:{conversationId:'fixture-b'}};
+ document.querySelector('.messageMessageListwrapper').append(staleBubble);
+ check(await run('conversation:fixture-a','','must-block-conflict')==='conversationChanged','block write when stale bubble conflicts with store');
+ staleBubble.remove();
+ delete window.conversationStore;
+ // No ID source and no header title must fail-closed instead of blindly trusting __ddNativeChatID.
+ const hdrTitleEl=document.querySelector('.RightPanelHeadertitle');
+ const savedHdrTitle=hdrTitleEl.textContent;
+ hdrTitleEl.textContent='';
+ check(await run('conversation:fixture-a','','must-block-unverified')==='conversationChanged','block write when neither ID nor header title is readable');
+ hdrTitleEl.textContent=savedHdrTitle;
  parent.postMessage({ok:true},'*');
 })().catch(e=>parent.postMessage({ok:false,error:e.stack},'*'));
 '''
 runner = runner.replace('HELPERS', raw('DYChatWebBridge.swift', 'helpersJS'))
+runner = runner.replace('ACTIVE', raw('DYChatComposerBridge.swift', 'activeConversationJS'))
 runner = runner.replace('COMPOSER', raw('DYChatComposerBridge.swift', 'helpersJS'))
 runner = runner.replace('EDIT', raw('DYChatComposerBridge.swift', 'editJS'))
 runner = runner.replace('ACTION', raw('DYChatComposerBridge.swift', 'actionJS'))

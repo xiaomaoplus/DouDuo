@@ -289,8 +289,10 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertIn("foregroundOutputMuted(userMuted: muted)", page)
         self.assertIn("stoppedForBackground = false", page)
         resign = app.split("func applicationWillResignActive", 1)[1].split("func applicationDidEnterBackground", 1)[0]
-        self.assertIn("pauseForInactivity()", resign)
+        self.assertNotIn("pauseForInactivity()", resign)
         self.assertNotIn("pauseAll()", resign)
+        background = app.split("func applicationDidEnterBackground", 1)[1].split("func applicationDidBecomeActive", 1)[0]
+        self.assertIn("pauseAll()", background)
         self.assertIn("func pauseForInactivity()", player)
         self.assertIn("func releaseCover()", player)
         self.assertIn("coverHold", player)

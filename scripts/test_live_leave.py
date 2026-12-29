@@ -27,7 +27,8 @@ check("audio?.isMuted = true" in warm[warm.index("static func silenceNow"):], "�
 check("silenceNow(h.controller)" in warm and "silenceNow(c)" in warm, "两条离开路径都立刻静音")
 check("a.isMuted = false" in page, "0.6 秒内划回来会取消静音")
 check("enum DDAudioKeepAlive" in probe and "AVAudioSourceNode" in probe, "有静音保活（参照 GuoDuo）")
-check("DDAudioKeepAlive.start()" in probe[probe.index("static func ensureActive"):], "起播激活会话时拉起保活")
+check("DDAudioKeepAlive.start()" not in probe[probe.index("static func ensureActive"):], "起播激活会话时不再自动拉起蓝牙静音保活")
+check("mode: .moviePlayback" in probe[probe.index("static func ensureActive"):], "起播激活会话时保持 moviePlayback 模式")
 check("DDAudioKeepAlive.release()" in (R / "ShortVideoPlayer.swift").read_text(), "交还音频会话时停保活")
 
 # Compile the production startup gate up to the point where it touches the audio engine.
@@ -133,8 +134,9 @@ check("DDAudioFloor.valid(token)" in rv and "c === (warm?.controller ?? player)"
 check(page.count("restoreTask?.cancel(); restoreTask = nil") >= 2, "撤权 / 离开时取消恢复任务")
 sl = warm[warm.index("static func stopLater"):]
 check(sl.index("silenceNow(c)") < sl.index("c.stop()"), "直接停播前也先静音清空已排好的声音")
-lifecycle = page[page.index("UIApplication.willResignActiveNotification"):page.index("DDAudioFloor.changed")]
-check(lifecycle.count("suspendForInactivity()") == 2, "失去焦点就停播，进后台补漏")
+lifecycle = page[page.index("UIApplication.didEnterBackgroundNotification"):page.index("DDAudioFloor.changed")]
+check("willResignActiveNotification" not in page, "直播卡不再因下拉控制中心（失焦）停播")
+check(lifecycle.count("suspendForInactivity()") == 1, "仅在进入后台时停播直播")
 suspend = page[page.index("private func suspendForInactivity()"):page.index("private func stop(immediately:")]
 check(suspend.index("guard !DDPlayback.bgPlay") < suspend.index("stop(immediately: true)"), "听书开启时不打断直播")
 check(suspend.index("stop(immediately: true)") < suspend.index("setActive(false"), "先停流再释放音频会话")

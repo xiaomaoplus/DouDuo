@@ -215,11 +215,11 @@ enum DDAudioSessionGate {
     private static var active = false
     static func ensureActive() {
         let s = AVAudioSession.sharedInstance()
-        if active, s.category == .playback { return }
-        try? s.setCategory(.playback, options: DYLaunchMute.sessionOptions)
+        if active, s.category == .playback, s.mode == .moviePlayback { return }
+        try? s.setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
         try? s.setActive(true)
         active = true
-        DDAudioKeepAlive.start()
+        // 不再自动启动蓝牙静音保活 AVAudioEngine，避免与 AVPlayer 并跑干扰控制中心空间音频切换
     }
     /// 不看缓存标记，直接再激活一次（便宜）。VLC 停播时会把音频会话关掉（setActive:NO），
     /// 推荐里刷过直播卡后，下一条缓冲满了 rate=0 不动）。

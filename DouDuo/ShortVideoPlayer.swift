@@ -508,6 +508,7 @@ struct PlayerPage: View {
 
     @State private var player: AVPlayer?
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
+    @AppStorage(DYSpatialAudio.key) private var spatialAudio = false
     @StateObject private var pictureInPicture = DYPictureInPicture()
     @State private var imgGen: AVAssetImageGenerator?
     @State private var duration: Double = 0
@@ -882,10 +883,7 @@ struct PlayerPage: View {
             seamAudio.onBackgroundEnded = nil
             ffWatch.detach()
         }
-        // 切后台 / 来电 / 下拉控制中心立刻停声（否则退出 App 声音还在响）
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            pauseForBackground()
-        }
+        // 仅在真正切后台 / 来电中断时停声；下拉控制中心 / 通知栏（willResignActive）保持播放，便于随时调节音频设置
         .onReceive(NotificationCenter.default.publisher(for: DDAudioSessionGate.lostNotification)) { _ in
             resumeIfStolen()
         }
@@ -944,6 +942,11 @@ struct PlayerPage: View {
         .onChange(of: autoPiP) { _, _ in
             guard let p = player, vlc == nil else { return }
             bindSeamlessAudio(to: p, initialPos: p.currentTime().seconds, active: isActive, playing: isPlaying)
+        }
+        .onChange(of: spatialAudio) { _, on in
+            if let it = player?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
+            if let it = nextPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
+            if let it = hdPlayer?.currentItem { DYSpatialAudio.apply(to: it, enabled: on) }
         }
         .preference(key: DYOfflineHoldKey.self, value: offlineContext?.inLibrary == true && isActive && rateBoost && chromeModeRaw == "conceptTikTok")
         .onChange(of: rateBoost) { _, on in boost?.boosting = on }
@@ -1026,7 +1029,7 @@ struct PlayerPage: View {
                 return
             }
             if active, shouldFastStart(p) {
-                try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
                 try? AVAudioSession.sharedInstance().setActive(true)
                 startFast(hd: p)
                 return
@@ -1397,6 +1400,7 @@ struct PlayerPage: View {
     /// 头部缓存文件：把播放终点钉在安全位置，播到这里会正常 ended，而不是卡在没数据的尾部
     private func makeItem(asset: AVAsset) -> AVPlayerItem {
         let item = AVPlayerItem(asset: asset)
+        DYSpatialAudio.apply(to: item)
         if let h = headEndSeconds, h > 0 {
             item.forwardPlaybackEndTime = CMTime(seconds: h, preferredTimescale: 600)
         }
@@ -1424,7 +1428,9 @@ struct PlayerPage: View {
         ddWrite("DDHEAD continue remote(cold) at \(String(format: "%.1f", start))")
         #endif
         teardownPlayerOnly()
-        let np = AVPlayer(playerItem: AVPlayerItem(asset: DYMedia.asset(remote)))
+        let item = AVPlayerItem(asset: DYMedia.asset(remote))
+        DYSpatialAudio.apply(to: item)
+        let np = AVPlayer(playerItem: item)
         np.automaticallyWaitsToMinimizeStalling = true
         player = np
         attachObservers(np)
@@ -1442,7 +1448,9 @@ struct PlayerPage: View {
         // 本地 seek 是瞬时的，切换后不会再有等网络缓冲的卡顿
         let localFull = DYVideoCache.localURL(id)
         let src = localFull ?? remote
-        let np = AVPlayer(playerItem: AVPlayerItem(asset: DYMedia.asset(src)))
+        let item = AVPlayerItem(asset: DYMedia.asset(src))
+        DYSpatialAudio.apply(to: item)
+        let np = AVPlayer(playerItem: item)
         np.automaticallyWaitsToMinimizeStalling = true
         np.isMuted = true
         // 缓冲就绪后停住；接续点前后各留一点已缓冲数据，切换时 seek 是瞬时的
@@ -1532,6 +1540,7 @@ struct PlayerPage: View {
         #endif
         let asset = (pre?.currentItem?.asset as? AVURLAsset) ?? (localURL.map { AVURLAsset(url: $0) } ?? DYStream.asset(id: id, remote: url))
         let p = pre ?? AVPlayer(playerItem: makeItem(asset: asset))
+        if let it = p.currentItem { DYSpatialAudio.apply(to: it) }
         if localURL == nil, let pre, let h = headEndSeconds, pre.currentItem?.forwardPlaybackEndTime.seconds ?? 0 <= 0 {
             pre.currentItem?.forwardPlaybackEndTime = CMTime(seconds: h, preferredTimescale: 600)
         }
@@ -1557,7 +1566,7 @@ struct PlayerPage: View {
         }
         let shouldPlay = canControlPlayback && !userPaused
         if shouldPlay, shouldFastStart(p) {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             startFast(hd: p)
             return
@@ -1565,7 +1574,7 @@ struct PlayerPage: View {
         isPlaying = shouldPlay
         bindSeamlessAudio(to: p, initialPos: initialResumePosition, active: isActive, playing: shouldPlay)
         if shouldPlay {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, options: DYLaunchMute.sessionOptions)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             p.rate = playRate
         }
@@ -1658,7 +1667,9 @@ struct PlayerPage: View {
         hd.play()
         hdPlayer = hd; hdVisible = false
         // 低清：拿到一点数据就开播
-        let low = AVPlayer(playerItem: AVPlayerItem(asset: DYMedia.asset(f)))
+        let lowItem = AVPlayerItem(asset: DYMedia.asset(f))
+        DYSpatialAudio.apply(to: lowItem)
+        let low = AVPlayer(playerItem: lowItem)
         low.automaticallyWaitsToMinimizeStalling = false
         if resume.seconds > 1 { low.seek(to: resume) }
         player = low

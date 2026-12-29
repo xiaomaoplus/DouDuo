@@ -68,6 +68,7 @@ final class DYGalleryAudio: ObservableObject {
 
     private func build(_ url: URL) {
         let item = AVPlayerItem(asset: DYMedia.asset(url))
+        DYSpatialAudio.apply(to: item)
         let q = AVQueuePlayer()
         q.automaticallyWaitsToMinimizeStalling = true
         q.isMuted = mutedNow
@@ -102,6 +103,7 @@ final class DYGalleryAudio: ObservableObject {
 
     private func apply() {
         guard let p = player else { return }
+        p.items().forEach { DYSpatialAudio.apply(to: $0) }
         p.isMuted = mutedNow
         if DYGalleryAudioGate.canPlay(wantsPlay: wantsPlay, userPaused: userPaused, suspended: suspended, uncovered: uncovered) {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)

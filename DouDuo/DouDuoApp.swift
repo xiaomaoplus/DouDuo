@@ -16,7 +16,7 @@ final class DouDuoAppDelegate: NSObject, UIApplicationDelegate {
         return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
     }
     func applicationWillResignActive(_ application: UIApplication) {
-        DDPlayback.shared.pauseForInactivity()
+        // 下拉控制中心 / 通知栏只触发失焦不代表退后台，保持播放以免无法调节系统音频设置；真正退后台由 applicationDidEnterBackground 暂停。
     }
     func applicationDidEnterBackground(_ application: UIApplication) {
         DDPlayback.shared.pauseAll()

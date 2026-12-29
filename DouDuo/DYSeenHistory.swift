@@ -151,3 +151,18 @@ enum DYLaunchMute {
         }
     }
 }
+
+/// 空间音频开关（默认关）：关闭时给 AVPlayerItem 设 allowedAudioSpatializationFormats = []，
+/// 从播放器源头禁止系统对单声道 / 立体声 / 多声道做空间化与头部跟踪。
+/// 仅影响 AVPlayer 链路（推荐 / 关注 / 作品 / 离线 / 图集音乐 / 小窗连播），不影响走 VLC 的直播。
+enum DYSpatialAudio {
+    static let key = "douyin_spatial_audio_v1"
+
+    static var enabled: Bool {
+        UserDefaults.standard.bool(forKey: key)
+    }
+
+    static func apply(to item: AVPlayerItem, enabled: Bool = Self.enabled) {
+        item.allowedAudioSpatializationFormats = enabled ? .monoStereoAndMultichannel : []
+    }
+}

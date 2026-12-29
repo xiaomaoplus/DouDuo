@@ -1736,6 +1736,7 @@ final class DYPreloader {
         // 边下边播：预热的条经 ddstream 只取开头几秒（DYStreamPlan.horizon），划到才继续往后下
         let asset = local.map { AVURLAsset(url: $0) } ?? DYStream.asset(for: a, remote: url)
         let item = AVPlayerItem(asset: asset)
+        DYSpatialAudio.apply(to: item)
         // 紧挨着的下一条留 12 秒：够起播，又不会让播放器一路要到前瞻之外
         // （0 = 交给系统时，它会拼命往后要，被 ddstream 拦下就 park，划过去反而更慢）。
         // 再后面的留 8 秒，省流量（实际下多少仍由 ddstream 的允许范围决定）。
@@ -1853,6 +1854,7 @@ final class DYPreloader {
         release(a.id, old)
         // 重试一律直连在线地址（ddstream 出问题时的退路）
         let item = AVPlayerItem(asset: DYMedia.asset(remote))
+        DYSpatialAudio.apply(to: item)
         item.preferredForwardBufferDuration = 15
         let p = AVPlayer(playerItem: item)
         p.isMuted = true

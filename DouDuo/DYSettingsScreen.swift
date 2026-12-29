@@ -263,6 +263,7 @@ private struct DYPlaybackSettingsPage: View {
     @AppStorage(DYLetterboxFill.key) private var letterboxBlur = DYLetterboxFill.defaultOn
     @AppStorage(DDFrameRateCap.key) private var cap60 = false
     @AppStorage(DYLaunchMute.key) private var launchMuted = false
+    @AppStorage(DYSpatialAudio.key) private var spatialAudio = false
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
 
     var body: some View {
@@ -300,6 +301,11 @@ private struct DYPlaybackSettingsPage: View {
                 DDSettingRow(icon: "speaker.slash.fill", tint: DDSettingTint.orange, title: "打开时默认静音", subtitle: "不打断正在放的音乐") {
                     Toggle("打开时默认静音", isOn: $launchMuted).labelsHidden().tint(Color(uiColor: .systemGreen))
                         .accessibilityIdentifier("settings.launch.muted")
+                }
+                DDSettingRow(icon: "headphones.circle.fill", tint: DDSettingTint.orange, title: "空间音频",
+                             subtitle: "关闭后不再对视频和图集音乐做空间化与头部跟踪（不含 VLC 直播）") {
+                    Toggle("空间音频", isOn: $spatialAudio).labelsHidden().tint(Color(uiColor: .systemGreen))
+                        .accessibilityIdentifier("settings.spatialAudio")
                 }
                 DDSettingRow(icon: "pip.enter", tint: DDSettingTint.orange, title: "离开应用时自动画中画") {
                     Toggle("离开应用时自动画中画", isOn: $autoPiP).labelsHidden().tint(Color(uiColor: .systemGreen))

@@ -161,9 +161,7 @@ struct DYFeedLivePage: View {
         .ignoresSafeArea()
         .onAppear { if isCurrent { start() } }
         .onChange(of: isCurrent) { _, cur in cur ? start() : stop() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            suspendForInactivity()
-        }
+        // 下拉控制中心 / 通知栏保持播放，仅真正进入后台时暂停并释放音频会话
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             suspendForInactivity()
         }

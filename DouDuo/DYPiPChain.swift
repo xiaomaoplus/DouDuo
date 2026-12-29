@@ -89,6 +89,7 @@ final class DYPiPChain {
     private func load(_ a: DYAweme, remote: URL, into p: AVPlayer) {
         let asset = DYStream.asset(for: a, remote: remote)
         let item = AVPlayerItem(asset: asset)
+        DYSpatialAudio.apply(to: item)
         detachObserver()
         p.replaceCurrentItem(with: item)
         p.rate = rate

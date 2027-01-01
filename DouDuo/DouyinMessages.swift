@@ -895,6 +895,13 @@ struct DYMessagesScreen: View {
         }
         return capsuleLeftSetting && chromeModeRaw == DDChromeMode.conceptRail.rawValue
     }
+    @Environment(\.dyHingeClosed) private var hingeClosed
+    @AppStorage(DYDuoStatusPrefs.alignOuterKey) private var alignOuter = false
+    @AppStorage(DYDuoStatusPrefs.alignInnerKey) private var alignInner = true
+    /// Duo 右侧有系统时间 / 电池列时，概念模式右缘胶囊对齐到那一列（条件同首页）
+    private var alignsConceptToStatusColumn: Bool {
+        !conceptCapsuleLeft && DYDuoMetrics.isDuoHardware && (hingeClosed ? alignOuter : alignInner)
+    }
     /// 设置「胶囊靠左」：简洁 / 极简的侧栏换到左边（概念模式另走 conceptCapsuleLeft）
     private var simpleCapsuleLeft: Bool {
         capsuleLeftSetting && (chromeModeRaw == DDChromeMode.rail.rawValue || chromeModeRaw == DDChromeMode.minimal.rawValue)
@@ -950,6 +957,9 @@ struct DYMessagesScreen: View {
     /// 系统自带的键盘避让在这里只让出一小截（真机 / 模拟器都是输入框和最后几条消息被键盘盖住），
     /// 所以按键盘的真实位置把没让够的部分补上。
     @State private var keyboardFrame: CGRect?
+    /// 键盘是否真的弹出着（willShow 之后、willHide 之前）。转屏时系统会补发一条旧方向下
+    /// 屏幕外键盘的位置，换算到新方向后像是贴底的键盘，不弹出时不采信这类位置。
+    @State private var keyboardShown = false
     @State private var chatPaneFrame = CGRect.zero
     /// 右侧栏所在容器的高度：键盘弹出会被缩掉一截，贴底排的栏就跟着上移。
     /// 记下没键盘时的高度，缩掉多少补回多少，栏就待在原地。
@@ -964,7 +974,7 @@ struct DYMessagesScreen: View {
                                             keyboardMinY: keyboardFrame.minY, keyboardMaxY: keyboardFrame.maxY)
     }
     private func noteKeyboard(_ note: Notification, hidden: Bool = false) {
-        var frame = hidden ? nil : (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)
+        var frame = hidden || !keyboardShown ? nil : (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)
         // 通知里是屏幕坐标，聊天窗格量的是窗口坐标：iPad 分屏 / 台前调度时窗口不在屏幕原点，要换算
         if let screenFrame = frame, let window = chatModel.web?.window {
             frame = window.convert(screenFrame, from: window.screen.coordinateSpace)
@@ -1614,6 +1624,7 @@ struct DYMessagesScreen: View {
                 .padding(.bottom, DYConceptMetrics.centeredRailBottom(screenHeight: h, railHeight: railHeight, items: tikTokDock ? 6 : 5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: conceptCapsuleLeft ? .bottomLeading : .bottomTrailing)
+                .modifier(DYStatusColumnAlign(enabled: alignsConceptToStatusColumn, tag: "msgRail"))
                 .themeShadow(.mediaLabel)
                 if keyboardFrame == nil, let conceptNav {
                     conceptNav(showingMine, liveEntryBadge) { mine in
@@ -2566,8 +2577,15 @@ struct DYMessagesScreen: View {
             }
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chatPaneFrame = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) {
+            keyboardShown = true
+            noteKeyboard($0)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { noteKeyboard($0) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { noteKeyboard($0, hidden: true) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) {
+            keyboardShown = false
+            noteKeyboard($0, hidden: true)
+        }
         .accessibilityElement(children: .contain)
     }
 
@@ -5094,10 +5112,8 @@ struct DYForwardOfficialScreen: View {
 /// 由官网已加载的分享组件处理选人、登录、签名与视频卡片协议；不拼造私信请求。
 @MainActor final class DYForwardWebModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     static let cachedNative = DYForwardWebModel(nativeOnly: true)
-    /// 转发走原生：朋友列表直接用私信会话（秒出），视频卡片用私信接口直接发，不再等网页分享框。
-    /// 关掉时仍走网页分享框那套
+    /// 设置 → 私信。原生选人后仍走网页分享，关闭时切回网页手动点按。
     static var nativeCard: Bool {
-        // 默认跟原生私信同开关；设置 › 原生开关 里可单独关掉，退回网页分享框
         DYNativeSwitch.forward.on
     }
     @Published private(set) var accountScope = ""

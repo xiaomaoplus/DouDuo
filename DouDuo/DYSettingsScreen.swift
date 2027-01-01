@@ -45,6 +45,11 @@ struct DYSettingsScreen: View {
                                      subtitle: "位置、大小、颜色、进度圈、时间电池") { EmptyView() }
                     }
                     .accessibilityIdentifier("settings.group.capsule")
+                    NavigationLink { DYMoreMenuScreen() } label: {
+                        DDSettingRow(icon: "ellipsis.circle", tint: DDSettingTint.gray, title: "「更多」菜单",
+                                     subtitle: "选择哪些按钮要显示，也能加入常用设置") { EmptyView() }
+                    }
+                    .accessibilityIdentifier("settings.group.more")
                 } header: { Text("界面") }
 
                 Section {
@@ -65,7 +70,7 @@ struct DYSettingsScreen: View {
                     .accessibilityIdentifier("settings.group.feed")
                     NavigationLink { DYMessageSettingsPage(close: { dismiss() }) } label: {
                         DDSettingRow(icon: "bell.badge.fill", tint: DDSettingTint.red, title: "私信",
-                                     subtitle: "应用内私信通知横幅") { EmptyView() }
+                                     subtitle: "应用内私信通知、原生多选转发") { EmptyView() }
                     }
                     .accessibilityIdentifier("settings.group.messages")
                 } header: { Text("播放与内容") }
@@ -422,6 +427,7 @@ private struct DYFeedSettingsPage: View {
 
 /// 设置 → 私信
 private struct DYMessageSettingsPage: View {
+    @AppStorage(DYNativeSwitch.forwardPickerKey) private var nativeForward = true
     let close: () -> Void
     @AppStorage(DYDMNotificationSettings.notifyKey) private var dmNotifications = true
 
@@ -431,6 +437,11 @@ private struct DYMessageSettingsPage: View {
                 DDSettingRow(icon: "bell.badge.fill", tint: DDSettingTint.red, title: "应用内私信通知", subtitle: "App 内收到私信时顶部弹横幅") {
                     Toggle("应用内私信通知", isOn: $dmNotifications).labelsHidden().tint(Color(uiColor: .systemGreen))
                         .accessibilityIdentifier("settings.dm.notify")
+                }
+                DDSettingRow(icon: "person.2.fill", tint: DDSettingTint.orange, title: "原生多选转发",
+                             subtitle: "逐人间隔 5～15 秒，仍可能掉登录。关闭后在网页手动发送。") {
+                    Toggle("原生多选转发", isOn: $nativeForward).labelsHidden().tint(Color(uiColor: .systemGreen))
+                        .accessibilityIdentifier("settings.dm.nativeForward")
                 }
             }
         }
